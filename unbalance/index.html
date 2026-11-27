@@ -303,6 +303,8 @@ button,input,select,textarea{border-radius:6px}
     <div class="card">
       <h2><span class="modtag">④</span>高级参数</h2>
       <div class="row"><label>接触摩擦 μ</label><input type="number" id="mu" step="0.05" min="0" value="0.4"><button class="nref" data-note="mu" title="接触切向摩擦 μ">?</button></div>
+      <div class="row"><label>急停半径 A</label><input type="number" id="stopr" step="0.05" min="0" value="0.05">
+        <span style="font-size:11px;color:var(--tx2)">格（判据 A）</span><button class="nref" data-note="stopr" title="判据 A 急停半径">?</button></div>
       <details style="margin-top:8px">
         <summary>更多（⚠ 未定案项）</summary>
         <div class="row"><label>每帧步数</label><input type="number" id="spf" min="1" max="3" value="1">
@@ -865,6 +867,7 @@ function simulate(cfg) {
   var totalDistById = {};
   var stopMarked = {};
   var stopArmed = false;
+  var sameFrameExit = false;
 
   for (k = 1; k <= maxF; k++) {
     var x0 = st.x, y0 = st.y;
@@ -935,7 +938,10 @@ function simulate(cfg) {
       var dA = Math.hypot(st.x - s3.ev.src.x, st.y - s3.ev.src.y);
       var dB = Math.hypot(st.x - es3.x, st.y - es3.y);
       var bR = (s3.ev.blockRadius == null) ? K.blockRadius : s3.ev.blockRadius;
-      var hitA = (dA < K.stopRadius), hitB = (dB < bR);
+      var aR = (s3.ev.radiusA == null)
+             ? ((cfg.stopRadius == null) ? K.stopRadius : cfg.stopRadius)
+             : s3.ev.radiusA;
+      var hitA = (dA < aR), hitB = (dB < bR);
       s3.forceZero = (hitA || hitB);
       if (!s3.forceZero || stopMarked[s3.id]) continue;
       stopMarked[s3.id] = true;
@@ -945,15 +951,28 @@ function simulate(cfg) {
       var cleared3 = false;
       if (alone3) { st.vx = 0; st.vy = 0; cleared3 = true; }
       var via3 = (hitA && hitB) ? 'A+B' : (hitA ? 'A' : 'B');
+      var stopAfter = !!s3.ev.stopAfterPull;
+      if (stopAfter) {
+        s3.unregistered = true;
+        if (!activePullSources(k).length) {
+          isUnbalanced = false;
+          st.vx = 0; st.vy = 0;
+          sameFrameExit = true;
+        }
+      }
       stopHit = { hit: true, id: s3.id, via: via3, cleared: cleared3,
-                  dist: (via3 === 'B') ? dB : dA, radius: (via3 === 'B') ? bR : K.stopRadius,
-                  distA: dA, distB: dB, radiusA: K.stopRadius, radiusB: bR };
+                  dist: (via3 === 'B') ? dB : dA, radius: (via3 === 'B') ? bR : aR,
+                  distA: dA, distB: dB, radiusA: aR, radiusB: bR, stopAfterPull: stopAfter };
       allLog.push({ t: '★ 进入急停（判据 ' + via3 + '）',
-        d: '判据 A 距拉力终点 distA=' + dA.toFixed(4) + '（≤' + K.stopRadius + ' ? ' + hitA + '）；判据 B 距效果源（施力者中心）distB=' +
+        d: '判据 A 距拉力终点 distA=' + dA.toFixed(4) + '（≤' + aR + ' ? ' + hitA + '）；判据 B 距效果源（施力者中心）distB=' +
            dB.toFixed(4) + '（≤' + bR + ' ? ' + hitB + '）（源 #' + s3.id + '）⇒ TryEarlyStopPull' +
            (alone3 ? '【在册源数==' + list3.length + ' 且为本源 ⇒ set_velocity(Vector2.zero) 清零速度】'
                    : '【在册源数==' + list3.length + ' ⇒ 多源共存，不清速度】') +
-           '；★ 只清速度、**不 EndPull** ⇒ 该源仍在册 ⇒ 失衡持续到拉力正常结束；★ 命中后每帧把力归零（对齐二进制 xorps）' });
+           (stopAfter
+             ? '；★ _stopAfterPulledBack=1 ⇒ 随即 Projectile.StopMe ⇒ OnProjectileStop ⇒ EndPull ⇒ 源注销' +
+               (sameFrameExit ? ' + stateMachine.Tick(0) ⇒ 【同帧退出失衡】' : '（尚有其它在册源 ⇒ 暂不退出）')
+             : '；★ _stopAfterPulledBack=0 ⇒ 只清速度、**不 EndPull** ⇒ 该源仍在册 ⇒ 失衡持续到拉力正常结束') +
+           '；★ 命中后每帧把力归零（对齐二进制 xorps）' });
     }
 
     for (ei = 0; ei < sources.length; ei++) {
@@ -1026,14 +1045,17 @@ function simulate(cfg) {
     }
 
     var fr = { k: k, x0: x0, y0: y0, x1: st.x, y1: st.y, v: Math.hypot(st.vx, st.vy),
-      ch: chs.join('+'), mu: muSum, state: (doPhysics ? '失衡' : '非失衡'), log: allLog, note: note };
+      ch: chs.join('+'), mu: muSum,
+      state: (doPhysics && !sameFrameExit) ? '失衡' : '非失衡', log: allLog, note: note };
     fr.sweptOnly = sweptSum;
     fr.srcCount = srcAtStart;
     fr.activeSources = actStart.map(function (s) { return { id: s.id, force: { x: s.force.x, y: s.force.y } }; });
     fr.protectUntil = protectUntil;
     fr.netForce = { x: st.fx, y: st.fy };
     fr.stopRadiusArmed = stopArmed;
+    fr.stopAfterPullExit = sameFrameExit;
     if (stopHit) fr.stopRadius = stopHit;
+    sameFrameExit = false;
     frames.push(fr);
   }
 
@@ -1200,6 +1222,47 @@ var CASES = [
       return {pass: !!(si>=0 && frozen && zeroF),
         info:'急停帧 k='+(si>=0?'#'+r.frames[si].k+'（判据 '+r.frames[si].stopRadius.via+'：distB='+r.frames[si].stopRadius.distB.toFixed(4)+' < '+r.frames[si].stopRadius.radiusB+' / distA='+r.frames[si].stopRadius.distA.toFixed(4)+'）':'—')
            + '；急停后冻结=' + frozen + '；急停帧施入力=' + (isFinite(f0)?f0.toExponential(2):'—') + '（须 0）'};
+    } },
+  { name:'测试13a · 判据 A 半径 0.25（溯光星源 S2 链接弹 ⇒ 第 10 帧才进圈，默认 0.05 会拖到第 12 帧）', axis:'x',
+    cfg:{walls:[], start:{x:6.642714,y:2.253532}, maxFrames:14, stopRadius:0.25,
+         forces:[{kind:'pull', hitFrame:1, forceLevel:0, massLevel:0, src:{x:6,y:3}, effSrc:{x:3,y:3},
+                  duration:30, decay:true, expireStop:true, stopAfterPull:false}]},
+    expectX:[6.642714,6.642714,6.613715,6.564163,6.500951,6.430593,6.357948,6.286069,6.216608,6.150329],
+    expectY:[2.253532,2.253532,2.287212,2.344764,2.418180,2.499897,2.584269,2.667751,2.748425,2.825403],
+    check:function(r){
+      var TOL = 1e-4;
+      var mx = 0, my = 0;
+      for (var k=1;k<=10;k++){
+        var f = r.frames[k-1]; if (!f) break;
+        mx = Math.max(mx, Math.abs(f.x1 - this.expectX[k-1]));
+        my = Math.max(my, Math.abs(f.y1 - this.expectY[k-1]));
+      }
+      var si = -1;
+      for (var i=0;i<r.frames.length;i++) if (r.frames[i].stopRadius && r.frames[i].stopRadius.hit){ si=i; break; }
+      var okR = si>=0 && Math.abs(r.frames[si].stopRadius.radiusA - 0.25) < 1e-9;
+      var okK = si>=0 && r.frames[si].k === 10;
+      var okXY = mx <= TOL && my <= TOL;
+      return {pass: !!(okR && okK && okXY),
+        info:'max|Δx|='+mx.toExponential(2)+' max|Δy|='+my.toExponential(2)+'（容差 '+TOL+'，k=1..10）'
+           + '；急停帧 k='+(si>=0?r.frames[si].k:'—')+'（期望 10）；生效半径A='+(si>=0?r.frames[si].stopRadius.radiusA:'—')
+           + '（期望 0.25）；判据='+(si>=0?r.frames[si].stopRadius.via:'—')};
+    } },
+  { name:'测试13b · _stopAfterPulledBack=1（进圈即 StopMe ⇒ 同帧退出失衡；对照组留圈到点）', axis:'x',
+    cfg:{walls:[], start:{x:6.642714,y:2.253532}, maxFrames:14, stopRadius:0.25,
+         forces:[{kind:'pull', hitFrame:1, forceLevel:0, massLevel:0, src:{x:6,y:3}, effSrc:{x:3,y:3},
+                  duration:30, decay:true, expireStop:true, stopAfterPull:true}]},
+    check:function(r){
+      var si = -1;
+      for (var i=0;i<r.frames.length;i++) if (r.frames[i].stopRadius && r.frames[i].stopRadius.hit){ si=i; break; }
+      var f = si>=0 ? r.frames[si] : null;
+      var okSame = !!f && f.state === '非失衡' && f.srcCount === 1 && f.stopAfterPullExit === true;
+      var okMoved = !!f && Math.hypot(f.x1 - f.x0, f.y1 - f.y0) > 0.01;
+      var nxt = si>=0 ? r.frames[si+1] : null;
+      var okFrozen = !!nxt && Math.abs(nxt.x1 - nxt.x0) < 1e-9 && nxt.srcCount === 0;
+      return {pass: !!(okSame && okMoved && okFrozen),
+        info:'急停帧 k='+(si>=0?f.k:'—')+'：态='+(f?f.state:'—')+'（期望 非失衡）、帧首源数='+(f?f.srcCount:'—')
+           + '、该帧位移='+(f?Math.hypot(f.x1-f.x0,f.y1-f.y0).toFixed(4):'—')+'（>0.01 ⇒ 物理步已过）'
+           + '；次帧位移='+(nxt?Math.hypot(nxt.x1-nxt.x0,nxt.y1-nxt.y0).toExponential(2):'—')+'（须 0）、源数='+(nxt?nxt.srcCount:'—')+'（须 0）'};
     } },
   { name:'序列1 · 双拉源叠加（源1 到点后仍不失衡，两源都结束才退）', axis:'x',
     cfg:{walls:[], start:{x:5,y:3}, maxFrames:30,
@@ -1447,9 +1510,13 @@ var MECH = [
       for (var i=0;i<r.frames.length;i++) if (r.frames[i].ch === 'EXIT') { ex = i; break; }
       return ex >= 0 && r.frames.slice(ex+1).some(function(f){ return f.state === '失衡'; });
     } },
-  { key:'stopRadius', name:'急停（判据 A 距拉力终点 ≤0.05 ∨ 判据 B 距效果源 ≤0.6708 ⇒ 清零速度一次、不 EndPull ⇒ 失衡持续到拉力结束）',
-    hint:'需要敌人进入拉力终点 0.05 内（A）或距效果源/施力者中心 0.6708 内（B）（如 测试10 / 测试11 / 序列7）',
+  { key:'stopRadius', name:'急停（判据 A 距拉力终点 ≤R_A ∨ 判据 B 距效果源 ≤0.6708 ⇒ 清零速度一次）',
+    hint:'R_A 默认 0.05，但弹道可覆盖（_pullToPosInBB ⇒ _pullSourceOffset+0.05，如溯光星源 S2 = 0.25）；'
+       + '需要敌人进入终点 R_A 内（A）或距效果源/施力者中心 0.6708 内（B）（如 测试10 / 测试11 / 测试13a / 序列7）',
     active:function(r){ return r.frames.some(function(f){ return f.stopRadius && f.stopRadius.hit; }); } },
+  { key:'stopAfterPull', name:'_stopAfterPulledBack=1（进急停圈即 StopMe ⇒ EndPull ⇒ 同帧退出失衡）',
+    hint:'需要事件带 stopAfterPull:true 且敌人真的进圈（如 测试13b；对照 测试13a 为 =0 留圈到点）',
+    active:function(r){ return r.frames.some(function(f){ return f.stopAfterPullExit === true; }); } },
   { key:'splashRadial', name:'溅射降级（太近/太歪 ⇒ 力度−2 且方向强制改径向）',
     hint:'需要 push 事件 + splash 开 + 「太近」(≤0.25 格) 或「方向 4 方向量化不符」(如 序列8 / 序列9)',
     active:function(r){ return (r.events||[]).some(function(e){ return e._splashHit; }); } },
@@ -1634,6 +1701,7 @@ function newEvent(kind){
     duration: (kind === 'pull') ? 30 : 0,
     decay: true,
     expireStop: false,
+    stopAfterPull: false,
     splash: false
   };
 }
@@ -1746,7 +1814,8 @@ function renderEvents(){
           '<th class="l">效果源 <span class="hint" style="font-weight:400">(干员位)</span></th>'+
           '<th class="l">力起点 <span class="hint" style="font-weight:400">(力源)</span></th>'+
           '<th class="l">方向模式</th><th class="l">方向</th>'+
-          '<th>时长(帧)</th><th class="l">衰减 / 溅射</th><th class="l">到点</th><th></th></tr>';
+          '<th>时长(帧)</th><th class="l">衰减 / 溅射</th><th class="l">到点</th>'
+          +'<th class="l">急停后</th><th></th></tr>';
   var ep = enemyPos();
   events.forEach(function(e, i){
     var isPull = e.kind === 'pull';
@@ -1778,11 +1847,14 @@ function renderEvents(){
       '<td class="l">' + (isPull
         ? '<select data-f="expireStop">'+optHtml([['1','清速+End'],['0','仅停力']], e.expireStop?'1':'0')+'</select>'
         : '<span class="hint">—</span>') + '</td>'+
+      '<td class="l">' + (isPull
+        ? '<select data-f="stopAfterPull" title="_stopAfterPulledBack">'+optHtml([['0','留圈到点'],['1','即刻结束']], e.stopAfterPull?'1':'0')+'</select>'
+        : '<span class="hint">—</span>') + '</td>'+
       '<td><button data-act="del" title="删除该事件">×</button></td>'+
     '</tr>';
   });
   if (!events.length)
-    h += '<tr><td class="l hint" colspan="12">还没有事件 —— 点上面的按钮添加（可加多个，各自按类型择帧生效）</td></tr>';
+    h += '<tr><td class="l hint" colspan="13">还没有事件 —— 点上面的按钮添加（可加多个，各自按类型择帧生效）</td></tr>';
   $('evtbl').innerHTML = h;
   $('evHint').innerHTML = events.length
     ? '共 <b>'+events.length+'</b> 个事件；点行可选中（选中行 = 地图上放「源」的目标）'
@@ -1802,6 +1874,7 @@ function readCfg(){
       o.duration = Math.max(0, intv0(e.duration));
       o.decay = !!e.decay;
       o.expireStop = !!e.expireStop;
+      o.stopAfterPull = !!e.stopAfterPull;
       o.totalDistance = null;
       if (e.dirMode === 'preset'){ o.dirMode = 'preset'; o.dir = dirOf(e, ep.x, ep.y); }
     } else {
@@ -1816,6 +1889,7 @@ function readCfg(){
     start: {x: ep.x, y: ep.y},
     forces: forces,
     mu: num('mu', 0.4),
+    stopRadius: Math.max(0, num('stopr', K.stopRadius)),
     frictionFactor: num('ff', 1),
     stepsPerFrame: intv('spf', 1),
     maxFrames: intv('maxf', 60),
@@ -2187,6 +2261,7 @@ $('evtbl').addEventListener('change', function(ev){
   else if (f === 'duration'){ e.duration = Math.max(0, intv0(v)); }
   else if (f === 'decay'){ e.decay = (v === '1'); }
   else if (f === 'expireStop'){ e.expireStop = (v === '1'); }
+  else if (f === 'stopAfterPull'){ e.stopAfterPull = (v === '1'); }
   else if (f === 'splash'){ e.splash = (v === '1'); }
   if (structural) renderEvents(); else refreshDerived();
   if (needDraw || structural) draw();
@@ -2196,7 +2271,7 @@ $('evtbl').addEventListener('change', function(ev){
   $(id).addEventListener('input', function(){ draw(); renderEvents(); });
   $(id).addEventListener('change', function(){ draw(); renderEvents(); });
 });
-['ml','cdmode','mu','ff','spf','maxf','blade'].forEach(function(id){
+['ml','cdmode','mu','stopr','ff','spf','maxf','blade'].forEach(function(id){
   $(id).addEventListener('input', refreshDerived);
   $(id).addEventListener('change', refreshDerived);
 });
