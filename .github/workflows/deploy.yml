@@ -29,13 +29,16 @@ jobs:
       - name: 仓库清单 / 通用痕迹 / 载荷与资源 / 关卡数据 / 体积
         run: python scripts/check_publish.py
 
-  deploy:
-    name: 部署
+  # upload 与 deploy 必须分在两个 job：
+  #   artifact 元数据最终一致，同一 job 里 upload 刚成功就 deploy 会查到 0 个
+  #   （实测 upload 成功、0.2s 后 deploy 报 "Found 0 artifact(s)"）。
+  #   跨 job 边界给元数据留出可见时间；名字带 run_id 避免整工作流重跑时同名歧义。
+  build:
+    name: 组装与上传
     needs: gate
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+    outputs:
+      artifact_name: ${{ steps.artifact_name.outputs.value }}
     steps:
       - uses: actions/checkout@v4
 
@@ -69,9 +72,25 @@ jobs:
           echo "--- 体积 ---"
           du -sh _site
 
+      - id: artifact_name
+        name: 定 artifact 名（每次 run 唯一）
+        run: echo "value=github-pages-${{ github.run_id }}-${{ github.run_attempt }}" >> "$GITHUB_OUTPUT"
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
           path: _site
+          name: ${{ steps.artifact_name.outputs.value }}
+
+  deploy:
+    name: 部署
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/configure-pages@v5
       - id: deployment
         uses: actions/deploy-pages@v4
+        with:
+          artifact_name: ${{ needs.build.outputs.artifact_name }}
