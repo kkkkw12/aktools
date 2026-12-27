@@ -1,7 +1,7 @@
 {
   "name": "明日方舟数据工具",
   "short_name": "舟数据工具",
-  "description": "波次帧账分析器 + 失衡位移逐帧模拟器，纯静态、手机可用。",
+  "description": "波次时间轴 + 失衡位移逐帧模拟器，纯静态、手机可用。",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

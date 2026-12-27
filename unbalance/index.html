@@ -261,6 +261,11 @@ button,input,select,textarea{border-radius:6px}
         <button id="addPull">＋ 拉力</button>
         <span class="hint" id="evHint"></span>
       </div>
+      <div class="row">
+        <label>浮空生效帧 <input id="lift" type="number" min="1" placeholder="留空关闭"></label>
+        <label>持续帧数 <input id="liftLen" type="number" min="1" value="1"></label>
+        <span class="hint">填帧首先检测到浮空的那一帧，硬直期也能打断。按实际持续帧数计算，期间忽略推拉，落地后可重新受力。</span>
+      </div>
       <div style="overflow:auto"><table id="evtbl" class="evtbl"></table></div>
     </div>
 
@@ -766,6 +771,9 @@ function normalizeForces(cfg) {
 function simulate(cfg) {
   var events = normalizeForces(cfg);
   var maxF = cfg.maxFrames || 60;
+  var lift = cfg.levitateFrame, duration = cfg.levitateFrames == null ? 1 : cfg.levitateFrames;
+  if (lift != null && (!Number.isSafeInteger(lift) || lift < 1 || !Number.isSafeInteger(duration) || duration < 1))
+    return {idx:-1, err:'浮空生效帧和持续帧数必须是正整数', frames:[]};
   var wallSet = cfg.walls;
   var st = { x: cfg.start.x, y: cfg.start.y, vx: 0, vy: 0, fx: 0, fy: 0 };
   var frames = [], k, i, ei;
@@ -854,6 +862,7 @@ function simulate(cfg) {
   function hasFuture(kk) {
     for (var j = 0; j < events.length; j++) {
       var e3 = events[j];
+      if (lift != null && kk >= lift && e3._hit < lift + duration) continue;
       if (!e3._dead && e3._lastEffect >= kk) return true;
     }
     return false;
@@ -874,6 +883,18 @@ function simulate(cfg) {
     var note = '';
     var wasUnbalanced = isUnbalanced;
 
+    if (lift != null && k >= lift && k < lift + duration) {
+      isUnbalanced = stopArmed = sameFrameExit = false;
+      protectUntil = 0;
+      st.vx = st.vy = st.fx = st.fy = pullAccum.x = pullAccum.y = 0;
+      sources.forEach(function(s){ if (s.ev._hit <= k) s.disabled = true; });
+      frames.push({k:k, x0:x0, y0:y0, x1:x0, y1:y0, v:0, ch:'LEVITATE',
+        state:wasUnbalanced ? '浮空打断' : '浮空', srcCount:0, activeSources:[],
+        protectUntil:0, netForce:{x:0,y:0}, stopRadiusArmed:false,
+        log:[{t:'帧首浮空', d:'清除速度与拉力，跳过本帧施力和位移。'}]});
+      if (k + 1 >= lift + duration && !hasFuture(k + 1)) break;
+      continue;
+    }
     st.fx = pullAccum.x; st.fy = pullAccum.y;
     pullAccum.x = 0; pullAccum.y = 0;
     var actStart = activePullSources(k);
@@ -1887,9 +1908,11 @@ function readCfg(){
   return {
     walls: walls.slice(),
     start: {x: ep.x, y: ep.y},
+    levitateFrame: $('lift').value === '' ? null : Number($('lift').value),
+    levitateFrames: Number($('liftLen').value),
     forces: forces,
     mu: num('mu', 0.4),
-    stopRadius: Math.max(0, num('stopr', K.stopRadius)),
+    stopRadius: Math.max(0, num('stopr', SIM.K.stopRadius)),
     frictionFactor: num('ff', 1),
     stepsPerFrame: intv('spf', 1),
     maxFrames: intv('maxf', 60),
@@ -2142,6 +2165,8 @@ function renderPresets(){
   });
 }
 function applyPreset(p){
+  $('lift').value = '';
+  $('liftLen').value = 1;
   var d = FORM_DEFAULTS;
   walls = (p.walls || []).map(function(w){ return w.slice(); });
   $('sx').value = p.start.x; $('sy').value = p.start.y;
