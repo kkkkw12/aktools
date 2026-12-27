@@ -254,17 +254,13 @@ button,input,select,textarea{border-radius:6px}
     </div>
 
     <div class="card">
-      <h2><span class="modtag">③</span>失衡事件序列 <span class="hint" style="font-weight:400">— 每行一个施力事件；同一序列可含多个力，各自按自身管道择帧生效</span><button class="nref" data-note="ev-timing" title="命中帧之后第几帧才有位移">?</button><button class="nref" data-note="dir-mode" title="方向模式与溅射降级">?</button></h2>
+      <h2><span class="modtag">③</span>失衡事件序列 <span class="hint" style="font-weight:400">— 每行独立设帧，强制打断在该帧所有推拉之后执行</span><button class="nref" data-note="ev-timing" title="推拉与打断的生效顺序">?</button><button class="nref" data-note="dir-mode" title="方向模式与溅射降级">?</button></h2>
       <div class="row">
         <button class="primary" id="addProj">＋ 弹道推力</button>
         <button id="addDirect">＋ 非弹道推力</button>
         <button id="addPull">＋ 拉力</button>
+        <button id="addInterrupt">＋ 强制打断失衡</button>
         <span class="hint" id="evHint"></span>
-      </div>
-      <div class="row">
-        <label>浮空生效帧 <input id="lift" type="number" min="1" placeholder="留空关闭"></label>
-        <label>持续帧数 <input id="liftLen" type="number" min="1" value="1"></label>
-        <span class="hint">填帧首先检测到浮空的那一帧，硬直期也能打断。按实际持续帧数计算，期间忽略推拉，落地后可重新受力。</span>
       </div>
       <div style="overflow:auto"><table id="evtbl" class="evtbl"></table></div>
     </div>
@@ -778,10 +774,18 @@ function simulate(cfg) {
   var st = { x: cfg.start.x, y: cfg.start.y, vx: 0, vy: 0, fx: 0, fy: 0 };
   var frames = [], k, i, ei;
 
+  var interrupts = new Set(), lastInterrupt = -1;
   var deadN = 0;
   for (ei = 0; ei < events.length; ei++) {
     var e = events[ei];
     e._dead = false;
+    if (e.kind === 'interrupt') {
+      if (!Number.isSafeInteger(e.hitFrame) || e.hitFrame < 1)
+        return {idx:-1, err:'打断生效帧必须是正整数', frames:[]};
+      interrupts.add(e.hitFrame);
+      e._hit = e._lastEffect = e.hitFrame;
+      continue;
+    }
     if (!e.effSrc) e.effSrc = e.src;
     var idx = K.zeroIndex + (e.forceLevel - e.massLevel);
     var fv;
@@ -862,6 +866,7 @@ function simulate(cfg) {
   function hasFuture(kk) {
     for (var j = 0; j < events.length; j++) {
       var e3 = events[j];
+      if (e3._hit <= lastInterrupt) continue;
       if (lift != null && kk >= lift && e3._hit < lift + duration) continue;
       if (!e3._dead && e3._lastEffect >= kk) return true;
     }
@@ -910,15 +915,17 @@ function simulate(cfg) {
       if (!(frictionAlive || srcCount > 0)) {
         st.vx = 0; st.vy = 0;
         isUnbalanced = false;
-        frames.push({ k: k, x0: x0, y0: y0, x1: st.x, y1: st.y, v: 0,
-          ch: 'EXIT', mu: 0, state: '非失衡', note: note,
-          srcCount: 0, activeSources: [], protectUntil: protectUntil,
-          netForce: { x: st.fx, y: st.fy }, stopRadiusArmed: stopArmed,
-          log: [{ t: 'OnTick ⇒ 退出',
-            d: '摩擦后 |v|=' + ns.toFixed(6) + ' ≤ ' + K.minSpd + ' 且硬直窗已过（保护至 k=' + protectUntil +
-               '）、在册拉动源数=' + srcCount + ' ⇒ OnExit 关箱，残差冻结' }] });
-        if (!hasFuture(k)) break;
-        continue;
+        if (!events.some(function(event){ return !event._dead && event._hit === k; })) {
+          frames.push({ k: k, x0: x0, y0: y0, x1: st.x, y1: st.y, v: 0,
+            ch: 'EXIT', mu: 0, state: '非失衡', note: note,
+            srcCount: 0, activeSources: [], protectUntil: protectUntil,
+            netForce: { x: st.fx, y: st.fy }, stopRadiusArmed: stopArmed,
+            log: [{ t: 'OnTick ⇒ 退出',
+              d: '摩擦后 |v|=' + ns.toFixed(6) + ' ≤ ' + K.minSpd + ' 且硬直窗已过（保护至 k=' + protectUntil +
+                 '）、在册拉动源数=' + srcCount + ' ⇒ OnExit 关箱，残差冻结' }] });
+          if (!hasFuture(k)) break;
+          continue;
+        }
       }
     }
 
@@ -1077,11 +1084,28 @@ function simulate(cfg) {
     fr.stopAfterPullExit = sameFrameExit;
     if (stopHit) fr.stopRadius = stopHit;
     sameFrameExit = false;
+    if (interrupts.has(k)) {
+      lastInterrupt = k;
+      isUnbalanced = stopArmed = false;
+      protectUntil = fr.protectUntil = 0;
+      st.vx = st.vy = pullAccum.x = pullAccum.y = fr.v = 0;
+      sources.forEach(function(source){
+        if (source.ev._hit <= k) {
+          source.disabled = source.unregistered = true;
+          source.registered = false;
+        }
+      });
+      fr.stopRadiusArmed = false;
+      fr.state = '非失衡';
+      fr.ch = (fr.ch ? fr.ch + '+' : '') + 'INTERRUPT';
+      fr.log.push({t:'帧末强制打断失衡', d:'保留本帧位移，清除速度、硬直和已命中的拉力。下一帧可重新受力。'});
+    }
     frames.push(fr);
+    if (lastInterrupt === k && !hasFuture(k + 1)) break;
   }
 
   var first = null;
-  for (ei = 0; ei < events.length; ei++) if (!events[ei]._dead) { first = events[ei]; break; }
+  for (ei = 0; ei < events.length; ei++) if (!events[ei]._dead && events[ei].kind !== "interrupt") { first = events[ei]; break; }
   return {
     idx: first ? first._idx : -1,
     forceVal: first ? first._forceVal : null,
@@ -1546,7 +1570,7 @@ var MECH = [
     active:function(r){
       var n = {};
       (r.events||[]).forEach(function(e){
-        if (e._dead || e.kind === 'pull') return;
+        if (e._dead || e.kind === 'interrupt' || e.kind === 'pull') return;
         n[e._hit] = (n[e._hit] || 0) + 1;
       });
       return Object.keys(n).some(function(kk){ return n[kk] > 1; });
@@ -1694,7 +1718,7 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
   });
 }
 
-var KIND_LABEL = { pushProj:'弹道推力', pushDirect:'非弹道推力', pull:'拉力' };
+var KIND_LABEL = { pushProj:'弹道推力', pushDirect:'非弹道推力', pull:'拉力', interrupt:'强制打断失衡' };
 
 function hasWall(x,y){ return walls.some(function(w){ return w[0]===x&&w[1]===y; }); }
 function toggleWall(x,y){
@@ -1752,6 +1776,7 @@ function arrowOf(deg){
   return best[1];
 }
 function firstDispFrame(e){
+  if (e.kind === 'interrupt') return Infinity;
   if (e.kind === 'pull') return (e.hitFrame|0) + 2;
   if (e.kind === 'pushDirect') return (e.hitFrame|0) + 1;
   return (e.hitFrame|0);
@@ -1775,6 +1800,7 @@ function draw(){
   var ep = enemyPos();
   var ex = ep.x, ey = ep.y, hasE = isFinite(ex) && isFinite(ey);
   events.forEach(function(e, i){
+    if (e.kind === 'interrupt') return;
     var sel = (i === selEv);
     var isPull = e.kind === 'pull';
     if (e.effSrc && isFinite(e.effSrc.x) && isFinite(e.effSrc.y) && (isPull || sel)){
@@ -1831,7 +1857,7 @@ function optHtml(list, cur){
   }).join('');
 }
 function renderEvents(){
-  var h = '<tr><th class="l">#</th><th class="l">类型</th><th>命中帧</th><th>力度</th>'+
+  var h = '<tr><th class="l">#</th><th class="l">类型</th><th>命中 / 生效帧</th><th>力度</th>'+
           '<th class="l">效果源 <span class="hint" style="font-weight:400">(干员位)</span></th>'+
           '<th class="l">力起点 <span class="hint" style="font-weight:400">(力源)</span></th>'+
           '<th class="l">方向模式</th><th class="l">方向</th>'+
@@ -1844,9 +1870,11 @@ function renderEvents(){
     h += '<tr data-i="'+i+'"'+(i===selEv?' class="sel"':'')+'>'+
       '<td class="l mono">'+(i+1)+'</td>'+
       '<td class="l"><select data-f="kind">'+
-        optHtml([['pushProj','弹道推力'],['pushDirect','非弹道推力'],['pull','拉力']], e.kind)+'</select></td>'+
-      '<td><input type="number" data-f="hitFrame" min="0" value="'+e.hitFrame+'" style="width:50px"></td>'+
-      '<td><input type="number" data-f="forceLevel" min="0" max="6" value="'+e.forceLevel+'" style="width:46px"></td>'+
+        optHtml([['pushProj','弹道推力'],['pushDirect','非弹道推力'],['pull','拉力'],['interrupt','强制打断失衡']], e.kind)+'</select></td>'+
+      '<td><input type="number" data-f="hitFrame" aria-label="'+(e.kind === 'interrupt' ? '打断生效帧' : '命中帧')+'" min="'+(e.kind === 'interrupt' ? 1 : 0)+'" value="'+e.hitFrame+'" style="width:50px"></td>';
+    if (e.kind === 'interrupt'){
+      h += '<td colspan="9" class="l hint">帧末打断，保留当帧位移。下一帧可重新受力。</td>';
+    } else h += '<td><input type="number" data-f="forceLevel" min="0" max="6" value="'+e.forceLevel+'" style="width:46px"></td>'+
       '<td class="l">x<input type="number" data-f="effx" step="0.5" value="'+e.effSrc.x+'" style="width:54px">'+
         ' y<input type="number" data-f="effy" step="0.5" value="'+e.effSrc.y+'" style="width:54px"></td>'+
       '<td class="l">x<input type="number" data-f="fsx" step="0.5" value="'+e.forceSrc.x+'" style="width:54px">'+
@@ -1870,15 +1898,15 @@ function renderEvents(){
         : '<span class="hint">—</span>') + '</td>'+
       '<td class="l">' + (isPull
         ? '<select data-f="stopAfterPull" title="_stopAfterPulledBack">'+optHtml([['0','留圈到点'],['1','即刻结束']], e.stopAfterPull?'1':'0')+'</select>'
-        : '<span class="hint">—</span>') + '</td>'+
-      '<td><button data-act="del" title="删除该事件">×</button></td>'+
+        : '<span class="hint">—</span>') + '</td>';
+    h += '<td><button data-act="del" title="删除该事件">×</button></td>'+
     '</tr>';
   });
   if (!events.length)
     h += '<tr><td class="l hint" colspan="13">还没有事件 —— 点上面的按钮添加（可加多个，各自按类型择帧生效）</td></tr>';
   $('evtbl').innerHTML = h;
   $('evHint').innerHTML = events.length
-    ? '共 <b>'+events.length+'</b> 个事件；点行可选中（选中行 = 地图上放「源」的目标）'
+    ? '共 <b>'+events.length+'</b> 个事件；点选推拉事件可在地图上放置力源'
     : '';
   refreshDerived();
 }
@@ -1887,6 +1915,7 @@ function readCfg(){
   var ml = intv('ml', 3);
   var ep = enemyPos();
   var forces = events.map(function(e, i){
+    if (e.kind === 'interrupt') return {kind:e.kind, hitFrame:e.hitFrame, sourceId:i};
     var o = { kind: e.kind, hitFrame: intv0(e.hitFrame), forceLevel: intv0(e.forceLevel),
               massLevel: ml, sourceId: i, splash: !!e.splash,
               src: {x: e.forceSrc.x, y: e.forceSrc.y},
@@ -1908,8 +1937,6 @@ function readCfg(){
   return {
     walls: walls.slice(),
     start: {x: ep.x, y: ep.y},
-    levitateFrame: $('lift').value === '' ? null : Number($('lift').value),
-    levitateFrames: Number($('liftLen').value),
     forces: forces,
     mu: num('mu', 0.4),
     stopRadius: Math.max(0, num('stopr', SIM.K.stopRadius)),
@@ -1927,6 +1954,11 @@ function showDerive(cfg, r){
   var txt = '<b>事件派生</b>（idx = 3 + 力级 − 重量级）：<br>';
   if (!cfg.forces.length) txt += '<span class="r">⚠ 事件序列为空 ⇒ 不会失衡</span><br>';
   cfg.forces.forEach(function(f){
+    if (f.kind === 'interrupt'){
+      txt += '#' + (f.sourceId+1) + ' <b>强制打断失衡</b>（第 ' + f.hitFrame + ' 帧末）' +
+        (f.hitFrame > cfg.maxFrames ? ' ⚠ 超出模拟帧数' : ' 清除速度与拉力') + '<br>';
+      return;
+    }
     var idx = SIM.K.zeroIndex + (f.forceLevel - f.massLevel);
     var tbl = f.kind === 'pull' ? SIM.K.pullForces : SIM.K.pushForces;
     var v = (idx >= 0 && idx < tbl.length) ? tbl[idx] : 0;
@@ -1964,10 +1996,10 @@ function showDerive(cfg, r){
     }
     txt += line + '<br>';
   });
-  if (events.some(function(e){ return e.splash; })){
+  if (events.some(function(e){ return e.kind !== 'interrupt' && e.splash; })){
     var near = events.filter(function(e){
       var d = (function(){ var dx = ep.x - e.effSrc.x, dy = ep.y - e.effSrc.y; return Math.hypot(dx,dy); })();
-      return e.kind !== 'pull' && d < Math.sqrt(SIM.K.tooCloseSqr);
+      return e.kind !== 'interrupt' && e.kind !== 'pull' && d < Math.sqrt(SIM.K.tooCloseSqr);
     });
     txt += '<span class="hint">★ 溅射降级已开（<b>仅对「方向模式 = 预设角度」的事件生效</b> —— 对应 <span class="mono">Nodes.Knockback._useSourceDirection</span> 为真）：<br>' +
       '① 目标距效果源 ≤ <b>0.25 格</b>（<span class="mono">TOO_CLOSE_TOLERANCE_SQR = 0.0625</span>）；或<br>' +
@@ -1976,8 +2008,9 @@ function showDerive(cfg, r){
       '⇒ 力度等级 −2 且<b>方向强制改为径向</b>（效果源 → 敌人）。' +
       (near.length ? '；<span class="y">当前有 ' + near.length + ' 个事件满足「太近」</span>' : '') + '</span><br>';
   }
-  if (cfg.forces.length > 1){
-    var order = cfg.forces.slice().sort(function(a,b){ return a.hitFrame - b.hitFrame; });
+  var order = cfg.forces.filter(function(f){ return f.kind !== 'interrupt'; });
+  if (order.length > 1){
+    order.sort(function(a,b){ return a.hitFrame - b.hitFrame; });
     txt += '<span class="hint">多力并存：最早施力 = 事件 #' + (order[0].sourceId+1) + '（命中帧 ' + order[0].hitFrame + '）；' +
       '同帧多份力按<b>矢量相加</b>（推 = 各冲量相加进速度、同帧一次积分；拉 = 各力矢量相加进同一力累加器），' +
       '线性摩擦每帧只削一次。</span><br>';
@@ -2001,7 +2034,7 @@ function render(frames, r){
       '<td><span class="tag '+cls+'">'+(f.ch||'—')+'</span></td>'+
       '<td class="mono">'+f.x1.toFixed(6)+', '+f.y1.toFixed(6)+'</td>'+
       '<td class="mono">'+Math.hypot(f.x1-f.x0, f.y1-f.y0).toFixed(6)+'</td>'+
-      '<td class="mono">'+f.v.toFixed(4)+'</td><td>'+f.state+warn+'</td>'+
+      '<td class="mono">'+f.v.toFixed(4)+'</td><td>'+(f.ch.includes('INTERRUPT') ? '帧末强制打断' : f.state)+warn+'</td>'+
       '<td class="mono">'+(f.srcCount==null?'—':f.srcCount)+'</td>'+
       '<td class="mono">'+nf+'</td>'+
       '<td class="l"><details><summary>展开 '+f.log.length+' 步'+(f.note?' ⚠':'')+'</summary><div class="steps">'+
@@ -2165,8 +2198,6 @@ function renderPresets(){
   });
 }
 function applyPreset(p){
-  $('lift').value = '';
-  $('liftLen').value = 1;
   var d = FORM_DEFAULTS;
   walls = (p.walls || []).map(function(w){ return w.slice(); });
   $('sx').value = p.start.x; $('sy').value = p.start.y;
@@ -2203,8 +2234,9 @@ function refreshDerived(){
   $('putHint').innerHTML = cur
     ? '当前选中 <b>事件 #' + (selEv+1) + '（' + KIND_LABEL[cur.kind] + '）</b>'
     : '<span class="y">先在序列里选中一个事件</span>';
-  $('putEff').disabled = !cur;
-  $('putForce').disabled = !cur;
+  var noSource = !cur || cur.kind === 'interrupt';
+  if (noSource) setPutMode('enemy');
+  $('putEff').disabled = $('putForce').disabled = noSource;
 }
 function syncCmpOff(){
   var f = Infinity;
@@ -2249,6 +2281,7 @@ $('cmp').onclick = compare;
 function addEv(kind){ events.push(newEvent(kind)); selEv = events.length-1; renderEvents(); draw(); syncCmpOff(); }
 $('addProj').onclick   = function(){ addEv('pushProj'); };
 $('addDirect').onclick = function(){ addEv('pushDirect'); };
+$('addInterrupt').onclick = function(){ addEv('interrupt'); };
 $('addPull').onclick   = function(){ addEv('pull'); };
 
 $('evtbl').addEventListener('click', function(ev){
@@ -2272,10 +2305,12 @@ $('evtbl').addEventListener('change', function(ev){
   var v = ev.target.value, structural = false, needDraw = false;
   if (f === 'kind'){
     e.kind = v;
+    if (v === 'interrupt') e.hitFrame = Math.max(1,e.hitFrame);
+    syncCmpOff();
     if (v === 'pull' && !e.dirMode) e.dirMode = 'link';
     structural = true;
   }
-  else if (f === 'hitFrame'){ e.hitFrame = Math.max(0, intv0(v)); syncCmpOff(); }
+  else if (f === 'hitFrame'){ e.hitFrame = Math.max(e.kind === 'interrupt' ? 1 : 0, intv0(v)); ev.target.value = e.hitFrame; syncCmpOff(); }
   else if (f === 'forceLevel'){ e.forceLevel = Math.max(0, intv0(v)); }
   else if (f === 'dirMode'){ e.dirMode = v; structural = true; }
   else if (f === 'ang'){ e.ang = parseFloat(v) || 0; structural = true; }
