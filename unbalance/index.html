@@ -310,6 +310,7 @@ button,input,select,textarea{border-radius:6px}
         <summary>更多（⚠ 未定案项）</summary>
         <div class="row"><label>每帧步数</label><input type="number" id="spf" min="1" max="3" value="1">
           <button class="nref" data-note="more" title="更多（未定案项）">?</button></div>
+        <div class="row"><label>TOI 模型</label><select id="toimodel"><option value="legacy">旧实测标定（默认）</option><option value="dynamic">动态子步（候选）</option></select><button class="nref" data-note="toi-model" title="TOI 模型区别">?</button></div>
         <div class="row"><label>刀锋 cd=0</label><select id="blade"><option value="auto">自动（相交⇒常规 / 相切⇒TOI）</option><option value="1">强制按 TOI</option><option value="0">强制按常规 REG</option></select></div>
         <div class="row"><label>最大帧数</label><input type="number" id="maxf" value="60"></div>
       </details>
@@ -654,6 +655,61 @@ function toiSubSteps(x0, y0, cx, cy, walls, cfg, log) {
   return { x: pos.x, y: pos.y, steps: steps, alpha1: (alpha1 === null ? 0 : alpha1), sweptOnly: sweptOnly };
 }
 
+function toiSubStepsDynamic(x0, y0, cx, cy, walls, cfg, log, vx, vy) {
+  var s0 = {x:x0,y:y0}, pos = {x:cx,y:cy}, alpha0 = 0, count = {}, events = [];
+  var prs = pairsAt(x0,y0,cx,cy,walls), known = new Set(prs.map(key));
+  var sweptOnly = prs.length - pairsAt(x0,y0,x0,y0,walls).length;
+  var guard = 0, steps = 0, muSum = 0, lastTrace = null, limited = false;
+  function key(w){ return w[0]+','+w[1]; }
+  for (;;) {
+    if (++guard > 200) {limited = true; break;}
+    var minA = 1, minW = null;
+    for (var i=0;i<prs.length;i++) {
+      var w = prs[i];
+      if ((count[key(w)] || 0) > K.maxSubSteps) continue;
+      var a = toiAlphaOf(s0.x,s0.y,pos.x,pos.y,w).a;
+      if (cfg.bladeToi !== undefined && Math.abs(manifoldAt(s0.x,s0.y,w).cd) < 1e-12)
+        a = cfg.bladeToi ? 0 : 1;
+      var globalA = Math.min(1, alpha0 + (1-alpha0)*a);
+      if (globalA < minA) {minA=globalA; minW=w;}
+    }
+    if (!minW || minA >= 1-10*Number.EPSILON) break;
+    var rel = (minA-alpha0)/(1-alpha0),
+        ax = s0.x+(pos.x-s0.x)*rel, ay = s0.y+(pos.y-s0.y)*rel;
+    count[key(minW)] = (count[key(minW)] || 0)+1;
+    var seed = manifoldAt(ax,ay,minW);
+    if (!seed.touch || seed.P <= 0) {count[key(minW)]=K.maxSubSteps+1; continue;}
+    var isl = [seed];
+    prs.forEach(function(w){
+      if (key(w)===key(minW)) return;
+      var m = manifoldAt(ax,ay,w);
+      if (m.touch && m.P>0) isl.push(m);
+    });
+    var sub = {x:ax,y:ay,vx:vx,vy:vy};
+    var pr = posCorrect(sub,isl,K.toiBg,K.toiIters,K.exitTolTOI);
+    lastTrace = pr.trace;
+    var vs = velSolve(sub,isl,(cfg.mu == null)?K.mu:cfg.mu);
+    muSum += vs.mu;
+    vx=sub.vx; vy=sub.vy;
+    alpha0=minA; s0={x:sub.x,y:sub.y};
+    var dt=(1-alpha0)*K.dt, d=Math.hypot(vx,vy)*dt;
+    if (d>K.maxTrans) {vx*=K.maxTrans/d;vy*=K.maxTrans/d;}
+    pos={x:s0.x+dt*vx,y:s0.y+dt*vy};
+    var added=[];
+    pairsAt(s0.x,s0.y,pos.x,pos.y,walls).forEach(function(w){
+      if (!known.has(key(w))) {known.add(key(w));prs.push(w);added.push(key(w));}
+    });
+    steps++;
+    events.push({wall:key(minW),alpha:alpha0,island:isl.map(function(m){return key(m.wall);}),
+      start:{x:ax,y:ay},corrected:{x:s0.x,y:s0.y},end:{x:pos.x,y:pos.y},velocity:{x:vx,y:vy},added:added});
+  }
+  if (log) log.push({t:'② SolveTOI 动态候选（'+steps+' 个有效子步）',
+    d:events.map(function(e){return '墙('+e.wall+') α='+e.alpha.toFixed(6)+' 岛序='+e.island.join('→')+
+      ' 修正后('+e.corrected.x.toFixed(6)+','+e.corrected.y.toFixed(6)+') → 剩余积分('+e.end.x.toFixed(6)+','+e.end.y.toFixed(6)+') 新对='+e.added.join('；');}).join('<br>')+
+      (limited?'<br>⚠ 触及候选安全上限':'<br>无更多有效事件'),trace:lastTrace});
+  return {x:pos.x,y:pos.y,vx:vx,vy:vy,steps:steps,mu:muSum,sweptOnly:sweptOnly,events:events,limited:limited};
+}
+
 function step(st, cfg) {
   var log = [], walls = cfg.walls;
   var x0 = st.x, y0 = st.y;
@@ -709,14 +765,17 @@ function step(st, cfg) {
   }
   var cx1 = st.x, cy1 = st.y;
 
+  var dynamic = cfg.toiModel === "dynamic";
   var loop = (cfg.continuous === false) ? { x: st.x, y: st.y, steps: 0 }
-                                        : toiSubSteps(x0, y0, cx1, cy1, walls, cfg, log);
+              : dynamic ? toiSubStepsDynamic(x0,y0,cx1,cy1,walls,cfg,log,st.vx,st.vy)
+                        : toiSubSteps(x0, y0, cx1, cy1, walls, cfg, log);
+  if (dynamic && cfg.continuous !== false) {st.vx=loop.vx;st.vy=loop.vy;muSum+=loop.mu;}
   st.x = loop.x; st.y = loop.y;
 
-  if (loop.steps) {
+  if (loop.steps && !dynamic) {
     var mfsF = manifoldsAt(st.x, st.y, walls);
     var vn1 = velSolve(st, mfsF);
-    log.push({ t: '\u2462 \u672b\u4f4d\u59ff\u901f\u5ea6\u8f6e \u00d7' + K.velIters, d: vn1.length ? vn1.join('\uff1b') : '\u65e0\u63a5\u89e6' });
+    log.push({ t: '\u2462 \u672b\u4f4d\u59ff\u901f\u5ea6\u8f6e \u00d7' + K.velIters, d: vn1.notes.length ? vn1.notes.join('\uff1b') : '\u65e0\u63a5\u89e6' });
     var ixR = st.vx * (1 - loop.alpha1) * K.dt, iyR = st.vy * (1 - loop.alpha1) * K.dt;
     st.x += ixR; st.y += iyR;
     log.push({ t: '\u00b7 \u5b50\u6b65\u79ef\u5206\uff08(1\u2212\u03b1)\u00b7dt\uff09',
@@ -725,7 +784,7 @@ function step(st, cfg) {
 
   st.x = Math.fround(st.x); st.y = Math.fround(st.y);
   log.push({ t: '\u2463 ClearForces + float32 \u5b58\u50a8', d: '(' + st.x.toFixed(7) + ', ' + st.y.toFixed(7) + ')' });
-  return { ch: loop.steps ? 'TOI' : (anyTouch ? 'REG' : 'NONE'), log: log, mu: muSum, sweptOnly: loop.sweptOnly || 0 };
+  return { ch: loop.steps ? 'TOI' : (anyTouch ? 'REG' : 'NONE'), log: log, mu: muSum, sweptOnly: loop.sweptOnly || 0, toiEvents: loop.events || [], toiLimited: !!loop.limited };
 }
 
 function normalizeForces(cfg) {
@@ -765,6 +824,7 @@ function normalizeForces(cfg) {
 }
 
 function simulate(cfg) {
+  if (cfg.toiModel != null && !["legacy","dynamic"].includes(cfg.toiModel)) return {err:"TOI 模型必须是 legacy 或 dynamic",frames:[]};
   var events = normalizeForces(cfg);
   var maxF = cfg.maxFrames || 60;
   var lift = cfg.levitateFrame, duration = cfg.levitateFrames == null ? 1 : cfg.levitateFrames;
@@ -863,6 +923,9 @@ function simulate(cfg) {
     }
     return out;
   }
+  function registeredPullSources() {
+    return sources.filter(function(s){return s.registered && !s.disabled && !s.unregistered;});
+  }
   function hasFuture(kk) {
     for (var j = 0; j < events.length; j++) {
       var e3 = events[j];
@@ -882,6 +945,19 @@ function simulate(cfg) {
   var stopMarked = {};
   var stopArmed = false;
   var sameFrameExit = false;
+  var endPullExit = false;
+  var postExitSample = null;
+  function endPullAndRecheck(source, frame) {
+    source.unregistered = true;
+    source.registered = false;
+    if (registeredPullSources().length) return {tick:false,exited:false,reason:'尚有其它在册源'};
+    if (!isUnbalanced) return {tick:false,exited:false,reason:'已经不在失衡态'};
+    if (Math.hypot(st.vx,st.vy) > K.minSpd) return {tick:true,exited:false,reason:'当前速度仍高于退出阈值'};
+    if (frame <= protectUntil) return {tick:true,exited:false,reason:'仍在硬直保护窗'};
+    isUnbalanced = false;
+    st.vx = st.vy = pullAccum.x = pullAccum.y = 0;
+    return {tick:true,exited:true,reason:'低速且保护窗已过'};
+  }
 
   for (k = 1; k <= maxF; k++) {
     var x0 = st.x, y0 = st.y;
@@ -894,7 +970,7 @@ function simulate(cfg) {
       st.vx = st.vy = st.fx = st.fy = pullAccum.x = pullAccum.y = 0;
       sources.forEach(function(s){ if (s.ev._hit <= k) s.disabled = true; });
       frames.push({k:k, x0:x0, y0:y0, x1:x0, y1:y0, v:0, ch:'LEVITATE',
-        state:wasUnbalanced ? '浮空打断' : '浮空', srcCount:0, activeSources:[],
+        state:wasUnbalanced ? '浮空打断' : '浮空', srcCount:0, scheduledSourceCount:0, srcCountAtEnd:0, frameStartExit:false, activeSources:[],
         protectUntil:0, netForce:{x:0,y:0}, stopRadiusArmed:false,
         log:[{t:'帧首浮空', d:'清除速度与拉力，跳过本帧施力和位移。'}]});
       if (k + 1 >= lift + duration && !hasFuture(k + 1)) break;
@@ -902,7 +978,9 @@ function simulate(cfg) {
     }
     st.fx = pullAccum.x; st.fy = pullAccum.y;
     pullAccum.x = 0; pullAccum.y = 0;
-    var actStart = activePullSources(k);
+    var scheduledStart = activePullSources(k);
+    var actStart = registeredPullSources();
+    var frameStartExit = false;
     var srcAtStart = actStart.length;
 
     if (wasUnbalanced) {
@@ -915,10 +993,12 @@ function simulate(cfg) {
       if (!(frictionAlive || srcCount > 0)) {
         st.vx = 0; st.vy = 0;
         isUnbalanced = false;
-        if (!events.some(function(event){ return !event._dead && event._hit === k; })) {
+        frameStartExit = true;
+        if (!events.some(function(event){ return !event._dead && event._hit === k; })
+            && !sources.some(function(s){return !s.disabled && !s.unregistered && !s.registered && s.beginFrame === k;})) {
           frames.push({ k: k, x0: x0, y0: y0, x1: st.x, y1: st.y, v: 0,
             ch: 'EXIT', mu: 0, state: '非失衡', note: note,
-            srcCount: 0, activeSources: [], protectUntil: protectUntil,
+            srcCount: 0, scheduledSourceCount: scheduledStart.length, srcCountAtEnd: 0, frameStartExit:true, activeSources: [], protectUntil: protectUntil,
             netForce: { x: st.fx, y: st.fy }, stopRadiusArmed: stopArmed,
             log: [{ t: 'OnTick ⇒ 退出',
               d: '摩擦后 |v|=' + ns.toFixed(6) + ' ≤ ' + K.minSpd + ' 且硬直窗已过（保护至 k=' + protectUntil +
@@ -939,6 +1019,7 @@ function simulate(cfg) {
     }
 
     var chs = [], allLog = [];
+    if (frameStartExit) allLog.push({t:"OnTick ⇒ 退出",d:"低速、保护窗已过且无已登记源；随后仍处理本帧新施力/BeginPull。"});
     var doPhysics = isUnbalanced;
     var consumed = (st.fx !== 0 || st.fy !== 0);
     if (doPhysics && consumed) {
@@ -947,7 +1028,7 @@ function simulate(cfg) {
            ') ⇒ 本帧积分为速度（力先写累加器，下一次物理步才成速度）' });
     }
     var stepsPerFrame = cfg.stepsPerFrame || 1;
-    var muSum = 0, sweptSum = 0;
+    var muSum = 0, sweptSum = 0, toiEvents = [], toiLimited = false;
     if (!doPhysics) {
       allLog.push({ t: '· 物理步跳过',
         d: '本帧敌人【非失衡】⇒ 不参与物理模拟（自主移动为写位置而非给速度，v ≡ 0，摩擦无从下手）；不碰撞求解、不积分、位置不变' });
@@ -955,6 +1036,8 @@ function simulate(cfg) {
     for (var sIdx = 0; doPhysics && sIdx < stepsPerFrame; sIdx++) {
       var r2 = step(st, cfg);
       chs.push(r2.ch); allLog = allLog.concat(r2.log); muSum += (r2.mu || 0); sweptSum += (r2.sweptOnly || 0);
+      toiEvents = toiEvents.concat(r2.toiEvents.map(function(e){return Object.assign({physicsStep:sIdx+1},e);}));
+      toiLimited = toiLimited || r2.toiLimited;
     }
 
     var stopHit = null;
@@ -974,23 +1057,21 @@ function simulate(cfg) {
       if (!s3.forceZero || stopMarked[s3.id]) continue;
       stopMarked[s3.id] = true;
       stopArmed = true;
-      var list3 = activePullSources(k);
+      var list3 = registeredPullSources();
       var alone3 = (list3.length === 1 && list3[0].id === s3.id);
       var cleared3 = false;
       if (alone3) { st.vx = 0; st.vy = 0; cleared3 = true; }
       var via3 = (hitA && hitB) ? 'A+B' : (hitA ? 'A' : 'B');
       var stopAfter = !!s3.ev.stopAfterPull;
+      var stopEnd = null;
       if (stopAfter) {
-        s3.unregistered = true;
-        if (!activePullSources(k).length) {
-          isUnbalanced = false;
-          st.vx = 0; st.vy = 0;
-          sameFrameExit = true;
-        }
+        stopEnd = endPullAndRecheck(s3, k);
+        sameFrameExit = sameFrameExit || stopEnd.exited;
+        endPullExit = endPullExit || stopEnd.exited;
       }
       stopHit = { hit: true, id: s3.id, via: via3, cleared: cleared3,
                   dist: (via3 === 'B') ? dB : dA, radius: (via3 === 'B') ? bR : aR,
-                  distA: dA, distB: dB, radiusA: aR, radiusB: bR, stopAfterPull: stopAfter };
+                  distA: dA, distB: dB, radiusA: aR, radiusB: bR, stopAfterPull: stopAfter, endPull: stopEnd };
       allLog.push({ t: '★ 进入急停（判据 ' + via3 + '）',
         d: '判据 A 距拉力终点 distA=' + dA.toFixed(4) + '（≤' + aR + ' ? ' + hitA + '）；判据 B 距效果源（施力者中心）distB=' +
            dB.toFixed(4) + '（≤' + bR + ' ? ' + hitB + '）（源 #' + s3.id + '）⇒ TryEarlyStopPull' +
@@ -998,7 +1079,7 @@ function simulate(cfg) {
                    : '【在册源数==' + list3.length + ' ⇒ 多源共存，不清速度】') +
            (stopAfter
              ? '；★ _stopAfterPulledBack=1 ⇒ 随即 Projectile.StopMe ⇒ OnProjectileStop ⇒ EndPull ⇒ 源注销' +
-               (sameFrameExit ? ' + stateMachine.Tick(0) ⇒ 【同帧退出失衡】' : '（尚有其它在册源 ⇒ 暂不退出）')
+               (stopEnd.tick ? ' + stateMachine.Tick(0)' : '') + '（' + stopEnd.reason + (stopEnd.exited ? ' ⇒ 同帧退出' : ' ⇒ 未导致退出') + '）'
              : '；★ _stopAfterPulledBack=0 ⇒ 只清速度、**不 EndPull** ⇒ 该源仍在册 ⇒ 失衡持续到拉力正常结束') +
            '；★ 命中后每帧把力归零（对齐二进制 xorps）' });
     }
@@ -1007,17 +1088,18 @@ function simulate(cfg) {
       var s2 = sources[ei];
       if (s2.disabled || s2.unregistered) continue;
       if (k !== s2.endFrame) continue;
-      var list = activePullSources(k);
+      var list = registeredPullSources();
       var alone = (list.length === 1 && list[0].id === s2.id);
       if (s2.stopAtExpire && s2.expireStop && alone) { st.vx = 0; st.vy = 0; }
-      s2.unregistered = true;
+      var expiryEnd = endPullAndRecheck(s2, k);
+      endPullExit = endPullExit || expiryEnd.exited;
       allLog.push({ t: '★ 拉力终止（' + (s2.stopAtExpire ? '时长到点' : '对照截断') + '）',
         d: (s2.stopAtExpire
               ? '剩余时间归 0 ⇒ 协程主循环入口 LE 判定 ⇒ TryEarlyStopPull' +
                 (alone ? '【Count==1 且为本源 ⇒ 清速度】' : '【多源共存 ⇒ 不清速度】') +
                 (s2.expireStop ? '' : '（对照开关 pexp=none：未清速度）')
               : '对照截断帧 pullEnd=' + s2.endFrame + ' ⇒ 直接 EndPull（不动速度）')
-          + ' + EndPull（接口槽 218）⇒ 注销该源；余下在册源数=' + activePullSources(k).length +
+          + ' + EndPull（接口槽 218）⇒ 注销该源；余下在册源数=' + registeredPullSources().length + (expiryEnd.tick ? '；Tick(0)：' + expiryEnd.reason : '；' + expiryEnd.reason) +
             '；★ 本帧该源不再施力（对齐二进制：到期迭代不 StillPull）' });
     }
 
@@ -1074,16 +1156,23 @@ function simulate(cfg) {
 
     var fr = { k: k, x0: x0, y0: y0, x1: st.x, y1: st.y, v: Math.hypot(st.vx, st.vy),
       ch: chs.join('+'), mu: muSum,
-      state: (doPhysics && !sameFrameExit) ? '失衡' : '非失衡', log: allLog, note: note };
+      state: (doPhysics && (!endPullExit || isUnbalanced)) ? '失衡' : '非失衡', log: allLog, note: note };
     fr.sweptOnly = sweptSum;
+    fr.toiModel = cfg.toiModel || "legacy";
+    fr.toiEvents = toiEvents;
+    fr.toiAdded = toiEvents.reduce(function(n,e){return n+e.added.length;},0);
+    fr.toiLimited = toiLimited;
     fr.srcCount = srcAtStart;
+    fr.scheduledSourceCount = scheduledStart.length;
+    fr.frameStartExit = frameStartExit;
     fr.activeSources = actStart.map(function (s) { return { id: s.id, force: { x: s.force.x, y: s.force.y } }; });
     fr.protectUntil = protectUntil;
     fr.netForce = { x: st.fx, y: st.fy };
     fr.stopRadiusArmed = stopArmed;
     fr.stopAfterPullExit = sameFrameExit;
+    fr.endPullExit = endPullExit;
     if (stopHit) fr.stopRadius = stopHit;
-    sameFrameExit = false;
+    sameFrameExit = endPullExit = false;
     if (interrupts.has(k)) {
       lastInterrupt = k;
       isUnbalanced = stopArmed = false;
@@ -1100,7 +1189,10 @@ function simulate(cfg) {
       fr.ch = (fr.ch ? fr.ch + '+' : '') + 'INTERRUPT';
       fr.log.push({t:'帧末强制打断失衡', d:'保留本帧位移，清除速度、硬直和已命中的拉力。下一帧可重新受力。'});
     }
+    fr.srcCountAtEnd = registeredPullSources().length;
     frames.push(fr);
+    if (postExitSample === k && !isUnbalanced && !hasFuture(k + 1)) break;
+    if (fr.endPullExit && !isUnbalanced && !hasFuture(k + 1)) postExitSample = k + 1;
     if (lastInterrupt === k && !hasFuture(k + 1)) break;
   }
 
@@ -1183,14 +1275,14 @@ var CASES = [
       var okForce = (lastF.v > 0.1);
       var okForceAtExp = (expF.y1 > lastF.y1);
       var okStop  = (expF.v === 0);
-      var okEnd   = (r.frames.length === exp + 1);
+      var okEnd   = expF.endPullExit === true && expF.state === "非失衡" && r.frames.length === exp + 1;
       var okState = (r.frames[r.frames.length-1].state === '非失衡');
       var okLag   = Math.abs((r.frames[g-1].y1 - r.frames[g-1].y0)) < 1e-12
                     && (r.frames[g].y1 - r.frames[g].y0) > 1e-9;
       return {pass: okForce && okForceAtExp && okStop && okEnd && okState && okLag,
-        info:'施力帧 '+g+'…'+exp+'（含收尾帧；力滞后一帧生效：k='+(g+1)+' 首次位移）'
+        info:'施力帧 '+g+'…'+(exp-1)+'（收尾帧消费旧力；力滞后一帧生效：k='+(g+1)+' 首次位移）'
            +'；f'+(exp-1)+'.y='+lastF.y1.toFixed(6)+
-             ' ⇒ f'+exp+'.y='+expF.y1.toFixed(6)+'（仍在动 ⇒ 该帧有力）；f'+exp+'.|v|='+expF.v.toFixed(4)+
+             ' ⇒ f'+exp+'.y='+expF.y1.toFixed(6)+'（仍在动 ⇒ 该帧消费旧力）；f'+exp+'.|v|='+expF.v.toFixed(4)+
              '；总帧数 '+r.frames.length+'（期望 '+(exp+1)+'），末帧态 '+r.frames[r.frames.length-1].state};
     } },
   { name:'测试9 · 缝内 2 级拉力（斜拉 ⇒ 切向摩擦 μ=0.4）', axis:'y',
@@ -1222,7 +1314,7 @@ var CASES = [
         info:'μ='+c.mu+'；TD 取自动(|源−敌|)='+TDauto.toFixed(5)+'（首帧 att≡1 ⇒ 首力 = 满额 10 N）'
            + '；max|Δx|='+mx.toExponential(2)+'(k='+kx+') max|Δy|='+my.toExponential(2)+'(k='+ky+')'
            + '（容差 '+TOLX+' / '+TOL+'）'
-           + '；帧数 '+r.frames.length+'（期望 32），第 31 帧仍有力（v='+r.frames[30].v.toFixed(4)+'）⇒ 第 32 帧 '+last.state};
+           + '；帧数 '+r.frames.length+'（期望 32），第 31 帧仍有位移（v='+r.frames[30].v.toFixed(4)+'）⇒ 第32帧静止采样 '+last.state};
     } },
   { name:'测试10 · 急停判据 A/B（k=19 两判据同帧首次为真 ⇒ 冻结；2级力/2重敌）', axis:'y',
     cfg:{walls:[], start:{x:3,y:3}, maxFrames:32,
@@ -1321,12 +1413,12 @@ var CASES = [
       var ok2 = r.frames.some(function(f){ return (f.srcCount||0) >= 2; });
       var f12 = r.frames[11];
       var okHold = !!f12 && f12.state === '失衡' && f12.v > 0.1;
-      var f22 = r.frames[21];
-      var okExit = !!f22 && f22.ch === 'EXIT';
+      var f21 = r.frames[20];
+      var okExit = !!f21 && f21.endPullExit === true && f21.state === "非失衡";
       return {pass: !!(okNet && ok2 && okHold && okExit),
         info:'k=3 净力=(' + (f3?f3.netForce.x.toFixed(4):'?') + ',' + (f3?f3.netForce.y.toFixed(4):'?') + ')（期望 (10,10)）；'
            + '曾 srcCount>=2=' + ok2 + '；k=12 态=' + (f12?f12.state:'?') + ' v=' + (f12?f12.v.toFixed(4):'?') + '（期望 失衡 且 >0.1）；'
-           + 'k=22 ch=' + (f22?f22.ch:'?') + '（期望 EXIT）'};
+           + 'k=21 同帧退出=' + okExit};
     } },
   { name:'序列2 · 推+拉共存（推出冲量、拉管退出；推不延长失衡）', axis:'x',
     cfg:{walls:[], start:{x:5,y:3}, maxFrames:30,
@@ -1338,14 +1430,14 @@ var CASES = [
       var f1 = r.frames[0], f2 = r.frames[1];
       var okNoMove1 = Math.abs(f1.x1 - f1.x0) < 1e-12;
       var okMove2 = Math.abs(f2.x1 - f2.x0) > 1e-9;
-      var okSrc1 = r.frames.slice(1, 21).every(function(f){ return f.srcCount === 1; });
-      var f22 = r.frames[21];
-      var okExit = !!f22 && f22.ch === 'EXIT';
+      var okSrc1 = r.frames[1].srcCount === 0 && r.frames[1].srcCountAtEnd === 1 && r.frames.slice(2, 21).every(function(f){ return f.srcCount === 1; });
+      var f21 = r.frames[20];
+      var okExit = !!f21 && f21.endPullExit === true && f21.state === "非失衡";
       return {pass: !!(okNoMove1 && okMove2 && okSrc1 && okExit),
         info:'k=1 位移=' + (f1.x1-f1.x0).toFixed(9) + '（期望 0）；k=2 位移=' + (f2.x1-f2.x0).toFixed(9) + '（期望 >0）；'
-           + 'k=2..21 srcCount 恒 1=' + okSrc1 + '；k=22 ch=' + (f22?f22.ch:'?') + '（期望 EXIT）'};
+           + 'k=2帧末登记、k=3..21帧首源数1=' + okSrc1 + '；k=21 同帧退出=' + okExit};
     } },
-  { name:'序列3 · 单源拉力时长到点（帧制 duration=15 ⇒ k=16 末清速度、k=17 退出）', axis:'y',
+  { name:'序列3 · 单源拉力时长到点（帧制 duration=15 ⇒ k=16 末清速度并复判退出）', axis:'y',
     cfg:{walls:[], start:{x:5,y:3}, maxFrames:25,
          forces:[{kind:'pull', hitFrame:1, forceLevel:2, massLevel:3, src:{x:5,y:5.5},
                   duration:15, expireStop:true, decay:true, totalDistance:2.5}]},
@@ -1354,7 +1446,7 @@ var CASES = [
       var lastF = r.frames[exp-2] || {}, expF = r.frames[exp-1] || {};
       var okForce = lastF.v > 0.1;
       var okStop  = expF.v === 0;
-      var okEnd   = (r.frames.length === exp + 1);
+      var okEnd   = expF.endPullExit === true && expF.state === "非失衡" && r.frames.length === exp + 1;
       var okLag   = Math.abs(r.frames[1].y1 - r.frames[1].y0) < 1e-12 && (r.frames[2].y1 - r.frames[2].y0) > 1e-9;
       return {pass: !!(okForce && okStop && okEnd && okLag),
         info:'duration=15 帧 ⇒ expireF=' + exp + '；k=' + (exp-1) + ' v=' + lastF.v.toFixed(4) + '（期望 >0.1）；k=' + exp +
@@ -1559,7 +1651,7 @@ var MECH = [
     hint:'R_A 默认 0.05，但弹道可覆盖（_pullToPosInBB ⇒ _pullSourceOffset+0.05，如溯光星源 S2 = 0.25）；'
        + '需要敌人进入终点 R_A 内（A）或距效果源/施力者中心 0.6708 内（B）（如 测试10 / 测试11 / 测试13a / 序列7）',
     active:function(r){ return r.frames.some(function(f){ return f.stopRadius && f.stopRadius.hit; }); } },
-  { key:'stopAfterPull', name:'_stopAfterPulledBack=1（进急停圈即 StopMe ⇒ EndPull ⇒ 同帧退出失衡）',
+  { key:'stopAfterPull', name:'_stopAfterPulledBack=1（进急停圈即 StopMe ⇒ EndPull；满足退出条件才同帧退出）',
     hint:'需要事件带 stopAfterPull:true 且敌人真的进圈（如 测试13b；对照 测试13a 为 =0 留圈到点）',
     active:function(r){ return r.frames.some(function(f){ return f.stopAfterPullExit === true; }); } },
   { key:'splashRadial', name:'溅射降级（太近/太歪 ⇒ 力度−2 且方向强制改径向）',
@@ -1584,9 +1676,9 @@ var MECH = [
       return Math.abs(f.x1 - f.x0) > 1.0 && f.ch.indexOf('TOI') < 0; }); } },
 ];
 
-function runCases() {
+function runCases(toiModel) {
   var res = CASES.map(function(c){
-    var r = simulate(c.cfg);
+    var r = simulate(toiModel ? Object.assign({},c.cfg,{toiModel:toiModel}) : c.cfg);
     if (r.err) return {name:c.name, pass:false, err:r.err, rows:[]};
     if (c.check) { var res = c.check(r); return {name:c.name, pass:res.pass, info:res.info, rows:[]}; }
     var vals = r.frames.map(function(f){ return c.axis === 'x' ? f.x1 : f.y1; });
@@ -1610,7 +1702,7 @@ function runCases() {
   });
   var cov = MECH.map(function(m){
     var hit = CASES.filter(function(c, i){
-      var r = simulate(c.cfg);
+      var r = simulate(toiModel ? Object.assign({},c.cfg,{toiModel:toiModel}) : c.cfg);
       if (r.err) return false;
       return m.active(r);
     }).map(function(c){ return c.name.replace(/^([^·]+·)\s*/, '').slice(0, 18); });
@@ -1629,7 +1721,7 @@ function runCases() {
 }
 
 return {K:K, simulate:simulate, CASES:CASES, runCases:runCases, manifoldAt:manifoldAt, roundHalfUp:roundHalfUp,
-        pairsAt:pairsAt, pairWindowCheck:pairWindowCheck};
+        pairsAt:pairsAt, pairWindowCheck:pairWindowCheck, toiSubStepsDynamic:toiSubStepsDynamic, toiSubStepsLegacy:toiSubSteps};
 })();
 if (typeof module !== 'undefined' && module.exports) module.exports = SIM;
 </script>
@@ -1944,6 +2036,7 @@ function readCfg(){
     stepsPerFrame: intv('spf', 1),
     maxFrames: intv('maxf', 60),
     continuous: $('cdmode').value === '1',
+    toiModel: $('toimodel').value,
     bladeToi: ($('blade').value === 'auto') ? undefined : ($('blade').value === '1'),
     stunned: true
   };
@@ -1951,7 +2044,7 @@ function readCfg(){
 
 function showDerive(cfg, r){
   var ep = cfg.start;
-  var txt = '<b>事件派生</b>（idx = 3 + 力级 − 重量级）：<br>';
+  var txt = '<b>事件派生</b>（idx = 3 + 力级 − 重量级）：<br>' + (cfg.continuous ? ('TOI：'+(cfg.toiModel === 'dynamic'?'⚠ 动态子步候选':'旧实测标定')+'<br>') : '');
   if (!cfg.forces.length) txt += '<span class="r">⚠ 事件序列为空 ⇒ 不会失衡</span><br>';
   cfg.forces.forEach(function(f){
     if (f.kind === 'interrupt'){
@@ -2024,18 +2117,18 @@ function showDerive(cfg, r){
 
 function render(frames, r){
   var h = '<tr><th>帧</th><th>步首 (x,y)</th><th>档位</th><th>末 (x,y)</th><th>Δ</th><th>|v|</th>'+
-          '<th>状态</th><th>源数</th><th>净力</th><th class="l">物理步内逐步</th></tr>';
+          '<th>状态</th><th title="真实帧首已登记源数；悬停可查看帧末与计划数">源数（帧首）</th><th>净力</th><th class="l">物理步内逐步</th></tr>';
   frames.forEach(function(f){
     var cls = (f.ch==='TOI'||f.ch==='TOI+TOI') ? 'toi' : (f.ch==='REG' ? 'reg' : (f.ch==='EXIT' ? 'ccd' : 'free'));
     var warn = (f.stopRadius && f.stopRadius.hit)
-      ? ' <span class="y" title="急停（判据 '+f.stopRadius.via+'）distA='+(f.stopRadius.distA||0).toFixed(4)+' / distB='+(f.stopRadius.distB||0).toFixed(4)+' ⇒ '+((f.stopRadius.cleared)?'清零速度':'多源 ⇒ 不清速度')+'（不 EndPull ⇒ 失衡持续到拉力结束）">⚠</span>' : '';
+      ? ' <span class="y" title="急停（判据 '+f.stopRadius.via+'）distA='+(f.stopRadius.distA||0).toFixed(4)+' / distB='+(f.stopRadius.distB||0).toFixed(4)+' ⇒ '+((f.stopRadius.cleared)?'清零速度':'多源 ⇒ 不清速度')+''+(f.stopRadius.stopAfterPull?'；EndPull：'+(f.stopRadius.endPull?.reason||'待复判'):'；保留至到期')+'">⚠</span>' : '';
     var nf = f.netForce ? ('(' + f.netForce.x.toFixed(2) + ',' + f.netForce.y.toFixed(2) + ')') : '—';
     h += '<tr><td>'+f.k+'</td><td class="mono">'+f.x0.toFixed(6)+', '+f.y0.toFixed(6)+'</td>'+
       '<td><span class="tag '+cls+'">'+(f.ch||'—')+'</span></td>'+
       '<td class="mono">'+f.x1.toFixed(6)+', '+f.y1.toFixed(6)+'</td>'+
       '<td class="mono">'+Math.hypot(f.x1-f.x0, f.y1-f.y0).toFixed(6)+'</td>'+
       '<td class="mono">'+f.v.toFixed(4)+'</td><td>'+(f.ch.includes('INTERRUPT') ? '帧末强制打断' : f.state)+warn+'</td>'+
-      '<td class="mono">'+(f.srcCount==null?'—':f.srcCount)+'</td>'+
+      '<td class="mono" title="帧末 '+(f.srcCountAtEnd??'—')+'；计划窗口 '+(f.scheduledSourceCount??'—')+'">'+(f.srcCount==null?'—':f.srcCount)+'</td>'+
       '<td class="mono">'+nf+'</td>'+
       '<td class="l"><details><summary>展开 '+f.log.length+' 步'+(f.note?' ⚠':'')+'</summary><div class="steps">'+
         (f.note? '<div style="color:var(--warn)">'+f.note+'</div>':'') +
@@ -2142,7 +2235,7 @@ function csv(){
   a.href = URL.createObjectURL(blob); a.download = 'unbalance_sim.csv'; a.click();
 }
 
-var FORM_DEFAULTS = { ml:3, cdmode:'1', mu:0.4, ff:1, spf:1, blade:'auto', maxf:60 };
+var FORM_DEFAULTS = { ml:3, cdmode:'1', mu:0.4, ff:1, spf:1, blade:'auto', toimodel:'legacy', maxf:60 };
 var PRESETS = {
   sA:{ label:'情景A 竖直上推', walls:[[5,2],[6,2],[5,4]], start:{x:5,y:3.5},
        events:[{kind:'pushProj', hitFrame:1, forceLevel:1, dirMode:'preset', ang:90,
@@ -2206,6 +2299,7 @@ function applyPreset(p){
   $('mu').value = (p.mu != null) ? p.mu : d.mu;
   $('ff').value = (p.ff != null) ? p.ff : d.ff;
   $('spf').value = (p.spf != null) ? p.spf : d.spf;
+  $('toimodel').value = p.toiModel || d.toimodel;
   $('blade').value = (p.blade != null) ? String(p.blade) : d.blade;
   $('maxf').value = (p.maxf != null) ? p.maxf : d.maxf;
   events = (p.events || []).map(function(e){
@@ -2331,7 +2425,7 @@ $('evtbl').addEventListener('change', function(ev){
   $(id).addEventListener('input', function(){ draw(); renderEvents(); });
   $(id).addEventListener('change', function(){ draw(); renderEvents(); });
 });
-['ml','cdmode','mu','stopr','ff','spf','maxf','blade'].forEach(function(id){
+['ml','cdmode','mu','stopr','ff','spf','maxf','blade','toimodel'].forEach(function(id){
   $(id).addEventListener('input', refreshDerived);
   $(id).addEventListener('change', refreshDerived);
 });

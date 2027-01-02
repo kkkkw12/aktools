@@ -177,7 +177,7 @@ tr.wob td{background:var(--ut-wob-bg)}tr.first td{background:var(--ut-first-bg)}
     <button class="nref" data-note="dt" style="align-self:start;margin-top:4px">?</button></div>
   <div class="row"><label>容差 eps</label><input type="text" id="eps" value="1e-5">
     <button class="nref" data-note="eps" style="align-self:start;margin-top:4px">?</button></div>
-  <div class="row"><label>周期数</label><input type="number" id="cycles" value="20" min="1" max="2000"></div>
+  <div class="row"><label>周期/批次数</label><input type="number" id="cycles" value="20" min="1" max="2000"></div>
   <div class="row"><label>首 tick 帧</label><input type="text" id="firstTick" value="">
     <button class="nref" data-note="firsttick" style="align-self:start;margin-top:4px">?</button></div>
 
@@ -190,6 +190,13 @@ tr.wob td{background:var(--ut-wob-bg)}tr.first td{background:var(--ut-first-bg)}
     </select>
     <button class="nref" data-note="fp-canon" style="align-self:start;margin-top:4px">?</button>
   </div>
+  <div class="row"><label>周期 FP</label><select id="periodFpMode"><option value="">沿用默认</option><option value="float">float</option><option value="double">double</option><option value="literal">literal</option></select></div>
+  <div class="row"><label>初始冷却 FP</label><select id="r0FpMode"><option value="">沿用默认</option><option value="float">float</option><option value="double">double</option><option value="literal">literal</option></select></div>
+  <div class="row"><label>每帧 dt FP</label><select id="dtFpMode"><option value="">沿用默认</option><option value="float">float</option><option value="double">double</option><option value="literal">literal</option></select></div>
+  <div class="row"><label>容差 FP</label><select id="epsFpMode"><option value="">沿用默认</option><option value="float">float</option><option value="double">double</option><option value="literal">literal</option></select></div>
+  <div class="note">初始冷却填 period 时直接复用周期 raw，不单独转换。</div>
+  <div class="row"><label>推进方式<button class="nref" data-note="batch">?</button></label><select id="update"><option value="single">单次 Update / Next</option><option value="multiple">批量 UpdateMultiple / NextMultiple</option><option value="cost-drain">费用 Update / while Next</option></select></div>
+  <div class="note">批量模式每行是一次就绪更新，次数列是本帧兑现的周期数；仅支持 LE、不钳零、累加。</div>
   <div class="row"><label>判据</label>
     <select id="judge">
       <option value="LE">LE 单边容差</option>
@@ -213,7 +220,7 @@ tr.wob td{background:var(--ut-wob-bg)}tr.first td{background:var(--ut-first-bg)}
   <div class="presets" id="presetBtns"></div>
 
   <h3>范围说明<button class="nref" data-note="scope">?</button></h3>
-  <div class="note">覆盖同一类「到期扣减 + 续接」计时器的三种判据 × 三种续接组合。
+  <div class="note">覆盖单次推进、Precise 批量推进与费用循环；各实例实际调用何种路径须另核。
     权威口径：<b>逐帧模拟</b>；闭式递推只作校验列，不一致即显式告警。
     点开 <b>?</b> 看完整边界与不覆盖的范式。</div>
 </aside>
@@ -274,10 +281,10 @@ function exactRational(expr) {
     numStr = s.slice(0, slash).trim();
     denStr = s.slice(slash + 1).trim();
     var pw = denStr.match(/^2\s*\^\s*(\d+)$/);
-    if (pw) denStr = bigPow(2n, BigInt(pw[1])).toString();
+    if (pw) { if (Number(pw[1])>4096) return null; denStr = bigPow(2n, BigInt(pw[1])).toString(); }
   }
-  if (!/^[+-]?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(numStr) ||
-      !/^[+-]?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(denStr)) return null;
+  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(numStr) ||
+      !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(denStr)) return null;
   var n = decimalToFraction(numStr), d = decimalToFraction(denStr);
   if (!n || !d || d.p === 0n) return null;
   return { p: n.p * d.q, q: n.q * d.p };
@@ -337,11 +344,15 @@ function renewName(m) {
 }
 
 function closedL(judge, A, dt, eps, clamp) {
-  if (judge === 'BARE') return Math.max(1, Math.ceil(A / dt));
-  if (judge === 'LE')   return Math.max(1, Math.floor((A - eps) / dt) + 1);
-  var n = Math.max(1, Math.floor((A - eps) / dt) + 1);
+  function floorDiv(n,d){ var q=n/d; return n<0n && n%d!==0n ? q-1n : q; }
+  function ceilRatio(a,b){ return Number(-floorDiv(-BigInt(a),BigInt(b))); }
+  function strictBound(){ return Number(floorDiv(BigInt(A)-BigInt(eps),BigInt(dt))+1n); }
+  if (judge === 'BARE') return Math.max(1, ceilRatio(A,dt));
+  if (judge === 'LE')   return Math.max(1, strictBound());
+  if(eps===0) return null;
+  var n = Math.max(1, strictBound());
   if (Math.abs(A - n * dt) < eps) return n;
-  return clamp ? Math.max(1, Math.ceil(A / dt)) : null;
+  return clamp && eps > 0 ? Math.max(1, ceilRatio(A,dt)) : null;
 }
 function renew(mode, r, period) {
   if (mode === 'accumulate') return r + period;
@@ -375,55 +386,90 @@ function fpInfo(name, expr, sec, dtRaw, mode, parseExpr) {
            secStr:(raw / ONE).toFixed(9), dtMul: dtRaw ? raw / dtRaw : null,
            naiveDiff: nv !== raw };
 }
-function commas(n){ var s=String(Math.trunc(n)), out='', c=0; for(var i=s.length-1;i>=0;i--){ out=s[i]+out; if(++c%3===0 && i>0) out=','+out; } return out; }
+function commas(n){ if(!Number.isFinite(n)) return 'N/A'; var sign=n<0?'-':''; var s=String(Math.trunc(Math.abs(n))), out='', c=0; for(var i=s.length-1;i>=0;i--){ out=s[i]+out; if(++c%3===0 && i>0) out=','+out; } return sign+out; }
 
 function compute(inp) {
   var fpMode = inp.fpMode || 'float';
   if (FP_MODES.indexOf(fpMode) < 0) return { error:'未知 FP 口径：'+fpMode+'（只认 float/double/literal）' };
-  var dtSec = parseVal(inp.dt), dtRaw = toRaw(inp.dt, fpMode);
-  var epsSec = parseVal(inp.eps), epsRaw = toRaw(inp.eps, fpMode);
-  var periodSec = parseVal(inp.period), periodRaw = toRaw(inp.period, fpMode);
+  var modes = {};
+  for (var key of ['period','r0','dt','eps']) {
+    modes[key] = inp[key+'FpMode'] || fpMode;
+    if (!FP_MODES.includes(modes[key])) return {error:'未知 '+key+' FP 口径：'+modes[key]};
+  }
+  var dtSec = parseVal(inp.dt), dtRaw = toRaw(inp.dt, modes.dt);
+  var epsSec = parseVal(inp.eps), epsRaw = toRaw(inp.eps, modes.eps);
+  var periodSec = parseVal(inp.period), periodRaw = toRaw(inp.period, modes.period);
   var r0Mode = (inp.r0 === undefined || inp.r0 === '') ? 'period' : inp.r0;
   var r0Sec, r0Expr, r0Raw;
-  if (r0Mode === 'period')            { r0Sec = periodSec; r0Expr = String(inp.period)+' (= 周期)'; r0Raw = periodRaw; }
+  if (r0Mode === 'period')            { r0Sec = periodSec; r0Expr = String(inp.period)+' (= 周期)'; r0Raw = periodRaw; modes.r0 = modes.period; }
   else if (r0Mode === 0 || r0Mode === '0') { r0Sec = 0;  r0Expr = '0'; r0Raw = 0; }
-  else { r0Sec = parseVal(r0Mode); r0Expr = String(r0Mode); r0Raw = toRaw(r0Mode, fpMode); }
+  else { r0Sec = parseVal(r0Mode); r0Expr = String(r0Mode); r0Raw = toRaw(r0Mode, modes.r0); }
 
   if (!isFinite(dtRaw) || !isFinite(epsRaw) || !isFinite(periodRaw) || !isFinite(r0Raw) ||
       dtRaw <= 0 || periodRaw <= 0 || epsRaw < 0) {
     return { error:'参数非法：dt/period 必须 > 0，eps >= 0，且都能转成有限 FP。' };
   }
-  if (!isFinite(dtRaw) || Math.abs(periodRaw) > Number.MAX_SAFE_INTEGER ||
-      Math.abs(r0Raw) > Number.MAX_SAFE_INTEGER) {
+  if (![dtRaw,epsRaw,periodRaw,r0Raw].every(Number.isSafeInteger)) {
     return { error:'FP raw 超出 JS 安全整数范围（Number.MAX_SAFE_INTEGER）。' };
   }
 
   var judge = inp.judge || 'LE';
   var clamp = !!inp.clamp;
   var mode  = inp.renew || 'accumulate';
-  var cycles = Number(inp.cycles || 20);
+  var drain = inp.update === 'cost-drain', multiple = inp.update === 'multiple', batched = multiple || drain;
+  if (inp.update && inp.update !== 'single' && inp.update !== 'multiple' && inp.update !== 'cost-drain') return {error:'未知推进方式'};
+  if (batched && (judge !== 'LE' || clamp || mode !== 'accumulate')) return {error:'批量/费用循环仅支持 Precise 的 LE / 不钳零 / accumulate'};
+  if (drain && periodRaw < epsRaw) return {error:'费用循环要求周期 >= eps，避免异常大量重复结算'};
+  var cycles = Number(inp.cycles === undefined ? 20 : inp.cycles);
+  if (!Number.isInteger(cycles) || cycles < 1 || cycles > 2000) return {error:'周期/批次数必须为 1–2000 的整数'};
+  if (!['LE','IsZero','BARE'].includes(judge) || !['accumulate','reset','reload'].includes(mode)) return {error:'未知判据或续接方式'};
   var firstTick = (inp.firstTick === undefined || inp.firstTick === null || inp.firstTick === '')
                     ? null : Number(inp.firstTick);
 
+  if (firstTick !== null && !Number.isSafeInteger(firstTick)) return {error:'首 tick 帧必须为安全整数'};
+  function safe(x) { if (!Number.isSafeInteger(x)) throw new Error('中间 raw 或帧号超出 JS 安全整数范围'); return x; }
+  function countAt(s) {
+    if (!batched) return 1;
+    if (drain) {
+      var n = (BigInt(epsRaw)-1n-BigInt(s))/BigInt(periodRaw)+1n;
+      if(n>2147483647n) throw new Error('费用次数超出 int32 正数范围');
+      return Number(n);
+    }
+    var k = s > 0 ? 1n : (-BigInt(s) / BigInt(periodRaw)) + 1n;
+    if (k > 2147483647n) throw new Error('批量次数超出 int32 正数范围');
+    return Number(k);
+  }
+  function nextAt(s,k) {
+    return batched ? safe(s + safe(periodRaw*k)) : safe(renew(mode,s,periodRaw));
+  }
+
   var remaining = r0Raw, frame = 0, prevFire = 0;
   var maxL = Math.ceil(periodRaw / dtRaw) + 2;
-  var maxFrames = (cycles + 1) * maxL + 100;
+  var maxFrames = Math.min(2000000, (cycles + 1) * maxL + Math.max(0,Math.ceil(r0Raw/dtRaw)) + 100);
   var simRows = [], frames = [], aborted = false;
   while (simRows.length < cycles && frame < maxFrames) {
     frame++;
-    remaining -= dtRaw;
+    remaining = safe(remaining - dtRaw);
     var sRaw = remaining;
     var clampedNow = clamp && sRaw <= 0;
     if (clampedNow) remaining = 0;
     var isReady = ready(judge, remaining, epsRaw);
-    if (inp.trace) frames.push({frame:frame, remaining:remaining, ready:isReady, clamped:clampedNow});
+    var count = isReady ? (drain ? 0 : countAt(remaining)) : 0;
+    if (isReady && drain) {
+      var rr=remaining;
+      while (ready(judge,rr,epsRaw)) {
+        if (++count>1000000) throw new Error('费用循环单帧次数超出模拟上限');
+        rr=safe(rr+periodRaw);
+      }
+    }
+    if (inp.trace) frames.push({frame:frame, remaining:remaining, ready:isReady, clamped:clampedNow, count:count});
     if (isReady) {
       var L = frame - prevFire;
       var s = remaining;
-      var next = renew(mode, s, periodRaw);
+      var next = drain ? rr : nextAt(s,count);
       simRows.push({
-        cycle: simRows.length + 1, L:L, fireRel:frame,
-        fireGlobal: firstTick === null ? null : firstTick + frame - 1,
+        cycle: simRows.length + 1, L:L, fireRel:frame, count:count,
+        fireGlobal: firstTick === null ? null : safe(firstTick + frame - 1),
         s:s, sRaw:sRaw, next:next,
         A_start: (simRows.length === 0 ? r0Raw : simRows[simRows.length-1].next)
       });
@@ -437,17 +483,17 @@ function compute(inp) {
   for (var p = 1; p <= cycles; p++) {
     var Lc = closedL(judge, A, dtRaw, epsRaw, clamp);
     if (Lc === null) { closedRows.push({cycle:p, L:null, note:'判据窗口被 dt 步长跳过且未钳零 ⇒ 本周期无就绪帧'}); break; }
-    var sc  = A - Lc * dtRaw;
+    var sc  = safe(A - safe(Lc * dtRaw));
     var scc = (clamp && sc <= 0) ? 0 : sc;
-    var nxt = renew(mode, scc, periodRaw);
-    closedRows.push({cycle:p, L:Lc, A:A, s:scc, sRaw:sc, next:nxt});
+    var kc = countAt(scc), nxt = nextAt(scc,kc);
+    closedRows.push({cycle:p, L:Lc, count:kc, A:A, s:scc, sRaw:sc, next:nxt});
     A = nxt;
   }
 
   var agree = (simRows.length === closedRows.length);
   var mismatches = [];
   for (var i = 0; i < Math.min(simRows.length, closedRows.length); i++) {
-    if (simRows[i].L !== closedRows[i].L) { agree = false; mismatches.push(i+1); }
+    if (['L','count','s','next'].some(function(k){return simRows[i][k] !== closedRows[i][k];})) { agree = false; mismatches.push(i+1); }
   }
 
   var fromCleanPeriod = closedL(judge, periodRaw, dtRaw, epsRaw, clamp);
@@ -461,7 +507,7 @@ function compute(inp) {
   });
   if (nominal === null) nominal = fromCleanPeriod;
 
-  var m = Math.floor(periodRaw / dtRaw);
+  var m = Number(BigInt(periodRaw)/BigInt(dtRaw));
   var r = periodRaw - m * dtRaw;
   var rDt = r / dtRaw;
   var epsOverR = r > 0 ? (epsRaw / r) : Infinity;
@@ -477,8 +523,9 @@ function compute(inp) {
         flipTotal++;
         if (flipCycles.length < 12) flipCycles.push({cycle:px, L:Lx});
       }
-      var sx = Ax - Lx * dtRaw;
-      Ax = renew(mode, (clamp && sx <= 0) ? 0 : sx, periodRaw);
+      var sx = safe(Ax - safe(Lx * dtRaw));
+      sx = (clamp && sx <= 0) ? 0 : sx;
+      Ax = nextAt(sx,countAt(sx));
     }
   }
 
@@ -486,28 +533,28 @@ function compute(inp) {
     var cr = closedRows[k] || {};
     var isFirst = (k === 0 && r0Raw !== periodRaw);
     return {
-      cycle:row.cycle, L:row.L,
+      cycle:row.cycle, L:row.L, count:row.count, closedCount:cr.count === undefined ? null : cr.count,
       dL: (nominal === null ? null : row.L - nominal),
       wobble: !isFirst && nominal !== null && row.L !== nominal,
       isFirst: isFirst,
       fireRel:row.fireRel, fireGlobal:row.fireGlobal,
       A_start:row.A_start, s:row.s, sDt:row.s / dtRaw, next:row.next,
       closedL: (cr.L === undefined ? null : cr.L),
-      match: (cr.L === undefined ? null : (row.L === cr.L))
+      match: (cr.L === undefined ? null : (['L','count','s','next'].every(function(y){return row[y] === cr[y];})))
     };
   });
 
   return {
     cfg:{period:periodRaw, r0:r0Raw, dt:dtRaw, eps:epsRaw, judge:judge, clamp:clamp,
-         renew:mode, cycles:cycles, firstTick:firstTick, fpMode:fpMode},
+         renew:mode, cycles:cycles, firstTick:firstTick, fpMode:fpMode, fpModes:modes, update:drain?'cost-drain':multiple?'multiple':'single'},
     fp:{
-      period:fpInfo('周期长度', String(inp.period), periodSec, dtRaw, fpMode),
-      r0:    fpInfo('初始冷却', r0Expr, r0Sec, dtRaw, fpMode,
+      period:fpInfo('周期长度', String(inp.period), periodSec, dtRaw, modes.period),
+      r0:    fpInfo('初始冷却', r0Expr, r0Sec, dtRaw, modes.r0,
                     r0Mode === 'period' ? String(inp.period) : (r0Mode === 0 || r0Mode === '0' ? '0' : String(r0Mode))),
-      dt:    fpInfo('每帧 dt',  String(inp.dt),  dtSec, dtRaw, fpMode),
-      eps:   fpInfo('容差 eps', String(inp.eps), epsSec, dtRaw, fpMode)
+      dt:    fpInfo('每帧 dt',  String(inp.dt),  dtSec, dtRaw, modes.dt),
+      eps:   fpInfo('容差 eps', String(inp.eps), epsSec, dtRaw, modes.eps)
     },
-    fpMode:fpMode,
+    fpMode:fpMode, fpModes:modes, update:drain?'cost-drain':multiple?'multiple':'single',
     nominal:nominal, fromCleanPeriod:fromCleanPeriod,
     flipCycles:flipCycles, flipTotal:flipTotal,
     mFrames:m, residual:r, residualDt:rDt, epsOverR:epsOverR,
@@ -518,8 +565,8 @@ function compute(inp) {
 }
 
 var PRESETS = {
-  cost:     {label:'费用回复 (Precise)',   period:'1.0',  r0:'period', dt:DT_EXPR, eps:'1e-5', judge:'LE',     clamp:false, renew:'accumulate', cycles:14, note:'1.0 s · LE · 累加'},
-  sp:       {label:'技力充能 (Precise)',   period:'1.0',  r0:'period', dt:DT_EXPR, eps:'1e-5', judge:'LE',     clamp:false, renew:'accumulate', cycles:11, note:'1.0 s · LE · 累加 · 技力/SP 通道'},
+  cost:     {update:'cost-drain',label:'费用回复 (Precise)',   period:'1.0',  r0:'period', dt:DT_EXPR, eps:'1e-5', judge:'LE',     clamp:false, renew:'accumulate', cycles:14, note:'1.0 s · LE · 累加'},
+  sp:       {update:'multiple',label:'技力充能 (Precise)',   period:'1.0',  r0:'period', dt:DT_EXPR, eps:'1e-5', judge:'LE',     clamp:false, renew:'accumulate', cycles:11, note:'1.0 s · LE · 累加 · 技力/SP 通道'},
   normal:   {label:'塔露拉 normal 段',    period:'2.67', r0:'0',      dt:DT_EXPR, eps:'1e-5', judge:'LE',     clamp:false, renew:'accumulate', cycles:7,  firstTick:2,   note:'2.67 s · LE · 累加 · 含全局帧'},
   overload: {label:'塔露拉 overload 段',  period:'2.0',  r0:'0',      dt:DT_EXPR, eps:'1e-5', judge:'LE',     clamp:false, renew:'accumulate', cycles:9,  firstTick:543, note:'2.0 s · LE · 累加 · 含全局帧'},
   baseNext: {label:'基类 Next 复位',       period:'1.0',  r0:'period', dt:DT_EXPR, eps:'1e-5', judge:'IsZero', clamp:true,  renew:'reset',      cycles:6,  note:'1.0 s · 双边 · 复位（对照）'},
@@ -622,6 +669,32 @@ function selfTest() {
       !!compute({period:'1.0',dt:DT_EXPR,eps:'1e-5',fpMode:'bogus'}).error,
       'error='+compute({period:'1.0',dt:DT_EXPR,eps:'1e-5',fpMode:'bogus'}).error);
 
+  var simple={period:'0.2',r0:'period',dt:'0.05',eps:'1e-5',judge:'BARE',cycles:1};
+  var mixed=compute(Object.assign({},simple,{dtFpMode:'double'}));
+  chk('混合 FP：周期 float / dt double 裸判5帧（全 float 4帧）', mixed.cfg.period===858993472 && mixed.cfg.dt===214748364 && mixed.table[0].L===5 && compute(simple).table[0].L===4 && mixed.agree, JSON.stringify(mixed.cfg));
+  var separate=compute({period:'0.2',r0:'0.2',dt:'0.05',eps:'1e-5',periodFpMode:'float',r0FpMode:'literal',dtFpMode:'double',epsFpMode:'literal',cycles:1});
+  chk('四项独立 FP 入参',separate.cfg.period===858993472&&separate.cfg.r0===858993459&&separate.cfg.dt===214748364&&separate.cfg.eps===42949&&separate.fp.r0.mode==='literal', JSON.stringify(separate.cfg));
+  var periodAlias=compute(Object.assign({},simple,{r0FpMode:'literal'}));
+  chk('r0=period 复用实际周期 raw',periodAlias.cfg.r0===periodAlias.cfg.period&&periodAlias.fp.r0.mode==='float','r0='+periodAlias.cfg.r0);
+  var batch={period:'0.01',dt:'0.05',eps:'1e-5',r0:'period',cycles:3,update:'multiple',trace:true};
+  var b=compute(batch);
+  chk('批量 .01s / .05s 首帧兑现5次', b.table[0].count===5&&b.table[0].L===1&&b.trace[0].count===5&&b.agree, JSON.stringify(b.table[0]));
+  var single=compute(Object.assign({},batch,{update:'single'}));
+  chk('同样输入单次只兑现1次',single.table[0].count===1&&single.agree, JSON.stringify(single.table[0]));
+  var bound={period:'100/2^32',r0:'100/2^32',dt:'199/2^32',eps:'2/2^32',fpMode:'literal',cycles:2,update:'multiple'};
+  var sp=compute(bound), co=compute(Object.assign({},bound,{update:'cost-drain'}));
+  chk('批量与费用循环的容差边界：剩+1 raw 时 SP1、费用2',sp.table[0].count===1&&sp.table[0].next===1&&co.table[0].count===2&&co.table[0].next===101&&sp.agree&&co.agree,JSON.stringify([sp.table[0],co.table[0]]));
+  var exact=compute(Object.assign({},bound,{dt:'600/2^32'}));
+  chk('精确整倍数：扣后 -5 周期，按公式兑现6次',exact.table[0].count===6&&exact.table[0].next===100&&exact.agree, JSON.stringify(exact.table[0]));
+  var pos=compute(Object.assign({},bound,{dt:'99/2^32'}));
+  chk('正余量小于 eps 仍兑现1次',pos.table[0].s===1&&pos.table[0].count===1&&pos.agree,JSON.stringify(pos.table[0]));
+  var edge=compute(Object.assign({},bound,{dt:'98/2^32'}));
+  chk('严格 LE：余量恰等于 eps 时不触发',edge.table[0].L===2&&edge.agree,JSON.stringify(edge.table[0]));
+  chk('批量拒绝不支持的钳零/复位/裸判',!!compute(Object.assign({},batch,{clamp:true})).error&&!!compute(Object.assign({},batch,{renew:'reset'})).error&&!!compute(Object.assign({},batch,{judge:'BARE'})).error,'error');
+  chk('拒绝非法独立口径和过大 raw',!!compute(Object.assign({},simple,{dtFpMode:'bogus'})).error&&!!compute(Object.assign({},simple,{dt:'99999999999999999'})).error,'error');
+  chk('费用循环拒绝 period < eps',!!compute(Object.assign({},bound,{update:'cost-drain',period:'1/2^32'})).error,'error');
+  var overflow=false; try { compute(Object.assign({},bound,{period:'1/2^32',dt:'1',eps:'1/2^32'})); } catch(e) { overflow=/int32/.test(e.message); }
+  chk('批量次数溢出明确报错',overflow,'int32');
   var pass = res.every(function(x){return x.ok;});
   return {pass:pass, results:res};
 }
@@ -723,7 +796,8 @@ function collect(){
   return {
     period:$('period').value, r0:$('r0').value, dt:$('dt').value, eps:$('eps').value,
     cycles:Number($('cycles').value), firstTick:$('firstTick').value.trim()===''?null:$('firstTick').value.trim(),
-    fpMode:$('fpMode').value,
+    fpMode:$('fpMode').value, update:$('update').value,
+    periodFpMode:$('periodFpMode').value, r0FpMode:$('r0FpMode').value, dtFpMode:$('dtFpMode').value, epsFpMode:$('epsFpMode').value,
     judge:$('judge').value, clamp:$('clamp').checked, renew:$('renew').value,
     trace:$('trace').checked
   };
@@ -732,6 +806,8 @@ function loadPreset(key){
   var p = TIMER.PRESETS[key]; if(!p) return;
   $('period').value=p.period; $('r0').value=p.r0; $('dt').value=p.dt; $('eps').value=p.eps;
   $('cycles').value=p.cycles; $('firstTick').value=(p.firstTick==null?'':p.firstTick);
+  $('fpMode').value=p.fpMode||'float'; $('update').value=p.update||'single';
+  ['period','r0','dt','eps'].forEach(function(k){ $(k+'FpMode').value=p[k+'FpMode']||''; });
   $('judge').value=p.judge; $('clamp').checked=p.clamp; $('renew').value=p.renew;
   run();
 }
@@ -747,7 +823,7 @@ function renderFP(res){
   ['period','r0','dt','eps'].forEach(function(k){
     var f=res.fp[k];
     var b=f.byMode;
-    function cell(m){ return '<td'+(m===mode?' class="ok"':' class="dim"')+'>'+cm(b[m])+'</td>'; }
+    function cell(m){ return '<td'+(m===f.mode?' class="ok"':' class="dim"')+'>'+cm(b[m])+'</td>'; }
     rows.push('<tr><td class="l dim">'+esc(f.name)+'</td><td class="l">'+esc(f.expr)+'</td>'+
       '<td>'+f.f32.toPrecision(12)+'</td>'+
       cell('float')+cell('double')+cell('literal')+
@@ -759,7 +835,7 @@ function renderFP(res){
   var names = {float:'float + 定点化（配置表 float 字段）',
                double:'double + 定点化（C# 代码 double 字面量，如 step mode 的 0.05）',
                literal:'字面量精确值定点化（数值与 double 平行，表达口径独立）'};
-  $('fpNote').innerHTML = '当前口径：<b>'+esc(names[mode]||mode)+'</b>。'+
+  $('fpNote').innerHTML = '默认口径：<b>'+esc(names[mode]||mode)+'</b>。各行高亮其实际口径。'+
     (anyDiff ? '本组参数 float 与 double/literal 得出不同 raw（见上表）——差几个单位，落在周期上整段帧账可能漂 1 帧。'
              : '本组参数三种口径 raw 一致。')+
     ' 三档的来路、例子与适用场景见标题旁的 <b>?</b>。';
@@ -768,7 +844,7 @@ function renderFP(res){
 function renderVerdict(res){
   var v='';
   if(res.agree && !res.aborted){
-    v='<div class="banner pass">✅ <b>解析 ≡ 逐帧模拟：逐周期全等</b>。权威输出来自逐帧模拟；闭式递推 <code>L(A)=max(1,⌊(A−eps)/dt⌋+1)</code> 与 <code>s=A−L·dt</code>、<code>A′=s+period</code> 独立算出同一组帧长。'+
+    v='<div class="banner pass">✅ <b>解析 ≡ 逐帧模拟：逐周期全等</b>。权威输出来自逐帧模拟；闭式递推与逐帧模拟的帧长、兑现次数、余量及续接值一致。'+
       (res.mismatches.length?('（不一致 @ '+res.mismatches.join(',')+'）'):'')+'</div>';
   } else if(!res.agree){
     var why = res.mismatches.length
@@ -778,7 +854,7 @@ function renderVerdict(res){
   }
   if(res.aborted) v+='<div class="banner fail">⚠ 未在帧数上限内凑足 '+res.cfg.cycles+' 个周期（该判据/参数组合可能永不就绪，例如 IsZero 双边窗口被 dt 步长跨过、且未开钳零兜底）。已输出 '+res.table.length+' 个周期。</div>';
   var wobs=res.table.filter(function(t){return t.wobble;}).map(function(t){return t.cycle;});
-  v+='<div class="banner info">FP 口径 <b>'+esc(res.fpMode)+'</b> · 判据 <b>'+esc(res.judgeName)+'</b> · 续接 <b>'+esc(res.renewName)+'</b> · 钳零 <b>'+(res.cfg.clamp?'开':'关')+'</b> · 基准帧长 L₀ <b>'+(res.nominal===null?'N/A':res.nominal)+'</b> 帧（模拟帧长众数）'+
+  v+='<div class="banner info">FP 口径 <b>'+esc(res.fpMode)+'</b> · 推进 <b>'+esc(res.update)+'</b> · 判据 <b>'+esc(res.judgeName)+'</b> · 续接 <b>'+esc(res.renewName)+'</b> · 钳零 <b>'+(res.cfg.clamp?'开':'关')+'</b> · 基准帧长 L₀ <b>'+(res.nominal===null?'N/A':res.nominal)+'</b> 帧（模拟帧长众数）'+
      ' · <code>Reset(true)</code> 首周期 <b>'+(res.fromCleanPeriod===null?'N/A':res.fromCleanPeriod)+'</b> 帧'+
      (res.cfg.firstTick!==null?' · 首 tick 帧 <b>'+res.cfg.firstTick+'</b>（已给全局帧列）':'')+
      ' · 波动周期：<b>'+(wobs.length?wobs.join(', '):'无')+'</b></div>';
@@ -795,13 +871,13 @@ function renderVerdict(res){
 
 function renderCycle(res){
   var hasG = res.cfg.firstTick!==null;
-  var h='<tr><th>周期</th><th>帧长 L</th><th>ΔL</th><th>相对触发帧</th>'+(hasG?'<th>全局帧</th>':'')+
+  var h='<tr><th>序号</th><th>兑现次数</th><th>帧长 L</th><th>ΔL</th><th>相对触发帧</th>'+(hasG?'<th>全局帧</th>':'')+
         '<th>就绪余量 s (raw)</th><th>s/dt</th><th>解析 L</th><th>≡模拟</th><th class="l">标记</th></tr>';
   var rows=[h];
   res.table.forEach(function(t){
     var cls = t.wobble?'wob':(t.isFirst?'first':'');
     var tag = (t.wobble?'<span class="tag w">波动</span>':'')+(t.isFirst?'<span class="tag f">首波</span>':'');
-    rows.push('<tr class="'+cls+'"><td>'+t.cycle+'</td><td><b>'+t.L+'</b></td>'+
+    rows.push('<tr class="'+cls+'"><td>'+t.cycle+'</td><td>'+t.count+'</td><td><b>'+t.L+'</b></td>'+
       '<td class="'+(t.dL>0?'wr':(t.dL<0?'bad':'dim'))+'">'+(t.dL===null?'—':(t.dL>0?'+':'')+t.dL)+'</td>'+
       '<td>'+t.fireRel+'</td>'+(hasG?'<td><b>'+t.fireGlobal+'</b></td>':'')+
       '<td>'+cm(t.s)+'</td><td>'+t.sDt.toFixed(6)+'</td>'+
@@ -810,12 +886,12 @@ function renderCycle(res){
       '<td class="l">'+tag+'</td></tr>');
   });
   $('cycleTable').innerHTML=rows.join('');
-  $('cycSub').textContent='共 '+res.table.length+' 周期 · '+(hasG?'含全局帧':'纯相对帧');
+  $('cycSub').textContent='共 '+res.table.length+(res.update!=='single'?' 个就绪批次 · ':' 周期 · ')+(hasG?'含全局帧':'纯相对帧');
 
   if(res.trace && res.trace.length){
     var t2='<details open><summary>逐帧明细（'+res.trace.length+' 帧，点开/收起）</summary><pre>';
-    t2+='帧\tremaining(raw)\t钳零\tready\n';
-    res.trace.forEach(function(f){ t2+=f.frame+'\t'+cm(f.remaining)+'\t'+(f.clamped?'→0':'')+'\t'+(f.ready?'✓ 触发':'')+'\n'; });
+    t2+='帧\tremaining(raw)\t钳零\t兑现次数\n';
+    res.trace.forEach(function(f){ t2+=f.frame+'\t'+cm(f.remaining)+'\t'+(f.clamped?'→0':'')+'\t'+f.count+'\n'; });
     t2+='</pre></details>';
     $('traceBox').innerHTML=t2;
   } else $('traceBox').innerHTML='';
@@ -835,6 +911,7 @@ function renderResidual(res){
   lines+='<div class="note" style="margin-top:8px">逐周期就绪余量 <code>s_p / dt</code>：'+esc(sList.join(' → '))+
     '<br>当 <code>s_p</code> 累积到 ≥ eps 时，本周期要多扣 1 帧才判就绪 ⇒ 帧长 +1。'+
     ' <b>会不会抖由「续接方式」决定</b>（保留余量⇒累积⇒抖；复位/重装⇒蒸发⇒不抖），容差只决定「迟早一帧」的阈值。</div>';
+  if(res.update!=='single') lines='<div class="note">批量模式每行可兑现多个周期；上表的帧长表示相邻就绪批次的间隔，不能按单次周期残差解释。</div>';
   $('residual').innerHTML=lines;
 }
 
@@ -884,7 +961,7 @@ function runSelf(){
   var orphan = NOTES.filter(function(n){ return !want[n.id]; }).map(function(n){ return n.id; });
   if (orphan.length) console.info('timer-notes.js 中未在正文挂 ? 的条目（只在全部说明里）：' + orphan.join(', '));
   ['period','r0','dt','eps','cycles','firstTick'].forEach(function(id){ $(id).addEventListener('change',run); });
-  $('fpMode').addEventListener('change',run);
+  ['fpMode','periodFpMode','r0FpMode','dtFpMode','epsFpMode','update'].forEach(function(id){$(id).addEventListener('change',run);});
   $('judge').addEventListener('change',run); $('clamp').addEventListener('change',run);
   $('renew').addEventListener('change',run); $('trace').addEventListener('change',run);
   loadPreset('cost');

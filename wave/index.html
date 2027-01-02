@@ -318,7 +318,11 @@ const CORE = (() => {
   const mtOf = sec => roundHalfUp(sec * 30000);
   const mtToFrames = ms => Math.max(0, Math.floor((ms + 500) / 1000));
   const waitRef = ms => ms <= 0 ? 0 : Math.max(1, mtToFrames(ms));
-  const wavePreFrames = sec => Math.max(1, roundHalfUp(sec / DT));
+  const roundToEven = x => {
+    const n = Math.floor(x), f = x - n;
+    return f < 0.5 ? n : f > 0.5 ? n + 1 : (n % 2 === 0 ? n : n + 1);
+  };
+  const wavePreFrames = sec => Math.max(1, roundToEven(Math.fround(Math.fround(sec) / Math.fround(DT))));
   const secToFrame = sec => Math.max(0, roundHalfUp(sec / DT));
   const frameToSec = f => +(f * DT).toFixed(2);
   const fmtSecond = f => Math.floor(f / 30) + "s" + String(f % 30).padStart(2, "0");
@@ -645,7 +649,7 @@ const CORE = (() => {
       const mt = wave.maxTimeWaitingForNextWave;
       const timeout = !isLast && mt != null && mt >= 0;
       wInfo.gateMode = timeout ? "timeout" : "infinite";
-      wInfo.gateMax = timeout ? Math.max(1, roundHalfUp(mt / DT)) : null;
+      wInfo.gateMax = timeout ? wavePreFrames(mt) : null;
       const cf = opts.clearFrames ? opts.clearFrames[wi] : null;
       let g;
       if (cf != null && cf !== "" && !isNaN(cf)) {
@@ -656,6 +660,7 @@ const CORE = (() => {
         if (g == null || isNaN(g)) g = 1;
         else g = Math.max(1, g);
       }
+      if (timeout) g = Math.min(g, wInfo.gateMax);
       wInfo.gate = g;
       cursor += g;
       cursor += wavePreFrames(parseFloat(wave.postDelay || 0));
